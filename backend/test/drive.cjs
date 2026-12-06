@@ -98,6 +98,21 @@ async function serveStatus(slug, file) {
 const meta = (title) => ({ title, tagline: "a test", description: "test game", tags: ["puzzle"], rating: { E: null }, resW: [], resH: [] });
 
 let pass = 0, fail = 0, findings = [];
+
+// Reads are queries, and the local chain routes a query to either validator;
+// one a block or two behind can answer with the state from before a write
+// that already finalized (seen 2026-12-06: fh -2, a restore read as still
+// quarantined). For a check that reads right after a state change, retry
+// for a bounded window before judging it — 15 s, then the check fails.
+async function eventually(read, ok, ms = 15000) {
+  const deadline = Date.now() + ms;
+  let v = await read();
+  while (!ok(v) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    v = await read();
+  }
+  return v;
+}
 function check(label, cond, detail) {
   if (cond) { pass++; console.log(`  PASS ${label}`); }
   else { fail++; console.log(`  FAIL ${label}${detail ? " — " + detail : ""}`); }
@@ -231,7 +246,7 @@ async function vote(who, caseId, restore) {
   await vote("admin", 4, true);
   const f3 = await vote("cora", 4, true);
   check("F3 restore votes accepted", "ok" in f3);
-  g = await gameOf(slug2);
+  g = await eventually(() => gameOf(slug2), (x) => x && "live" in x.status);
   check("F4 restored to live", g && "live" in g.status);
   const f5 = await report("r1", slug2, "second try");
   check("F5 reports were cleared on restore (r1 can report again)", "ok" in f5, JSON.stringify(f5));
@@ -248,9 +263,9 @@ async function vote(who, caseId, restore) {
   const [f10b] = dec([IDL.Variant({ ok: IDL.Nat, err: IDL.Text })], await call("emergency_freeze", enc([Blob, IDL.Text, IDL.Text], [tok("admin"), slug2, "double freeze"])));
   check("F10b no second case on an already-frozen game", "err" in f10b && f10b.err.includes("already quarantined"), JSON.stringify(f10b, (k,v)=>typeof v==="bigint"?Number(v):v));
   await vote("admin", 5, true); await vote("cora", 5, true);
-  g = await gameOf(slug2);
+  g = await eventually(() => gameOf(slug2), (x) => x && "live" in x.status);
   check("F11 ratified back to live", g && "live" in g.status);
-  s = await serveStatus(slug2, "index.html");
+  s = await eventually(() => serveStatus(slug2, "index.html"), (x) => x.code === 200);
   check("F12 restored game serves again (200)", s.code === 200 && s.body.includes("WHOLESOME"), `got ${s.code}`);
 
   console.log("═══ G. the public transparency log ═══");
@@ -409,6 +424,60 @@ async function vote(who, caseId, restore) {
   // A re-appointment starts clean.
   check("J14 cora re-appoints dana", "ok" in (await appoint("cora", "dana")));
   check("J14b dana starts with 0 backers", (await backersOf("dana")) === 0, String(await backersOf("dana")));
+
+  console.log("═══ K. curator review links for a quarantined game ═══");
+  const rawGet = async (path) => {
+    const r = await fetch(`${GATEWAY}/_/raw/${CID}/${path}`);
+    return { code: r.status, body: await r.text(), cache: r.headers.get("cache-control") };
+  };
+  const openReview = async (who, slug, ticket) => {
+    const [v] = dec([IDL.Variant({ ok: IDL.Nat64, err: IDL.Text })], await call("open_review", enc([Blob, IDL.Text, IDL.Text], [tok(who), slug, ticket])));
+    return v;
+  };
+  const ticket = () => require("crypto").randomBytes(32).toString("hex");
+  const StreamTok = IDL.Record({ slug: IDL.Text, path: IDL.Text, index: IDL.Nat, review: IDL.Text });
+  const streamChunk = async (slug, review) => {
+    const [v] = dec([IDL.Record({ body: Blob, token: IDL.Opt(StreamTok) })], await query("http_request_streaming_callback", enc([StreamTok], [{ slug, path: "index.html", index: 0n, review }])));
+    return Buffer.from(v.body).toString("utf8");
+  };
+
+  const kp = await publish("paula", "Review Me", "REVIEW-ME-MARKER");
+  check("K0 paula publishes a game to review", "ok" in kp, JSON.stringify(kp));
+  const kslug = kp.ok;
+  const [kf] = dec([IDL.Variant({ ok: IDL.Nat, err: IDL.Text })], await call("emergency_freeze", enc([Blob, IDL.Text, IDL.Text], [tok("cora"), kslug, "review-link test"])));
+  check("K0b cora freezes it", "ok" in kf, JSON.stringify(kf, (k, v) => (typeof v === "bigint" ? Number(v) : v)));
+  check("K0c it no longer serves at /g/ (451)", (await eventually(() => rawGet(`g/${kslug}/index.html`), (x) => x.code === 451)).code === 451);
+
+  const T1 = ticket();
+  const k1 = await openReview("r1", kslug, T1);
+  check("K1 a non-curator cannot open a review", "err" in k1 && k1.err === "curators only", JSON.stringify(k1));
+  check("K1b and that ticket does not serve", (await rawGet(`review/${T1}/${kslug}/index.html`)).code === 403);
+  const k2 = await openReview("cora", kslug, "abc123");
+  check("K2 a malformed ticket is refused", "err" in k2, JSON.stringify(k2));
+  const k2b = await openReview("cora", kslug, T1.toUpperCase());
+  check("K2b uppercase hex is refused (one canonical form)", "err" in k2b, JSON.stringify(k2b));
+  const k3 = await openReview("badguy", kslug, ticket());
+  check("K3 an invalid session cannot open a review", "err" in k3, JSON.stringify(k3));
+  const k4 = await openReview("cora", "no-such-game", ticket());
+  check("K4 no review for a game that isn't in the vault", "err" in k4, JSON.stringify(k4));
+
+  const T = ticket();
+  const k5 = await openReview("cora", kslug, T);
+  check("K5 a curator opens a review", "ok" in k5, JSON.stringify(k5, (k, v) => (typeof v === "bigint" ? String(v) : v)));
+  const rv = await rawGet(`review/${T}/${kslug}/index.html`);
+  check("K6 the review link serves the quarantined game (200 + marker)", rv.code === 200 && rv.body.includes("REVIEW-ME-MARKER"), `got ${rv.code}`);
+  check("K6b served no-store", rv.cache === "no-store", String(rv.cache));
+  const rvDir = await rawGet(`review/${T}/${kslug}`);
+  check("K6c the bare review path serves index.html", rvDir.code === 200 && rvDir.body.includes("REVIEW-ME-MARKER"), `got ${rvDir.code}`);
+  check("K7 /g/ still refuses everyone else (451)", (await rawGet(`g/${kslug}/index.html`)).code === 451);
+  check("K8 the ticket is bound to its game", (await rawGet(`review/${T}/${pubN.ok}/index.html`)).code === 403);
+  check("K9 a made-up ticket gets 403", (await rawGet(`review/${ticket()}/${kslug}/index.html`)).code === 403);
+  const k10 = await openReview("admin", kslug, T);
+  check("K10 a ticket can't be registered twice", "err" in k10, JSON.stringify(k10));
+  check("K11 streaming callback: valid review ticket gets the bytes", (await streamChunk(kslug, T)).includes("REVIEW-ME-MARKER"));
+  check("K11b streaming callback: no ticket gets nothing while quarantined", (await streamChunk(kslug, "")) === "");
+  check("K11c streaming callback: a made-up ticket gets nothing", (await streamChunk(kslug, ticket())) === "");
+  check("K12 a live game still serves normally at /g/", (await rawGet(`g/${pubN.ok}/index.html`)).code === 200);
 
   console.log(`\n═══ RESULT: ${pass} passed, ${fail} failed, ${findings.length} findings ═══`);
   for (const f of findings) console.log(`  ▲ ${f}`);

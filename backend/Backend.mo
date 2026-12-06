@@ -301,7 +301,7 @@ persistent actor Backend {
   // upload_id — without it, a retry after a failed install resumes the SAME
   // upload on the SAME validator (the id is derived from the hash), which
   // pins the deploy to that validator even when it's wedged.
-  transient let BUILD_TAG : Text = "2026-12-06 curator removal";
+  transient let BUILD_TAG : Text = "2026-12-06 curator review links";
 
   public query func build_tag() : async Text { BUILD_TAG };
 
@@ -1677,7 +1677,11 @@ persistent actor Backend {
   // http_request_streaming_callback (the engine can't self-call a query). The
   // token is our own small record — round-trips cleanly through the engine's
   // opaque-token path.
-  type StreamingToken = { slug : Text; path : Text; index : Nat };
+  // `review` is the curator review ticket the stream began under ("" when
+  // it is an ordinary /g/ request), so a quarantined game's large file keeps
+  // streaming for the curator who opened it and for nobody else. Text, not
+  // ?Text: the node hands the token back as an opaque Candid value.
+  type StreamingToken = { slug : Text; path : Text; index : Nat; review : Text };
   type StreamingCallbackResponse = { body : Blob; token : ?StreamingToken };
   type StreamingStrategy = {
     #Callback : {
@@ -1709,11 +1713,12 @@ persistent actor Backend {
 
   // A response for a stored file: inline when it fits one response, else the
   // first chunk + a streaming strategy the node follows for the rest.
-  func serveBytes(slug : Text, path : Text, ct : Text, ref : FileRef) : HttpResponse {
+  func serveBytes(slug : Text, path : Text, ct : Text, ref : FileRef, review : Text) : HttpResponse {
     let headers = [
       ("content-type", ct),
       ("access-control-allow-origin", "*"),
-      ("cache-control", "public, max-age=60"),
+      // A review serves a quarantined game: never let a cache keep it.
+      ("cache-control", if (review == "") "public, max-age=60" else "no-store"),
     ];
     if (ref.length <= SERVE_CHUNK) {
       { status_code = 200; headers; body = chunkOfRegion(ref, 0); streaming_strategy = null };
@@ -1724,7 +1729,7 @@ persistent actor Backend {
         body = chunkOfRegion(ref, 0);
         streaming_strategy = ?(
           #Callback {
-            token = { slug; path; index = 1 };
+            token = { slug; path; index = 1; review };
             callback = http_request_streaming_callback;
           }
         );
@@ -1732,7 +1737,74 @@ persistent actor Backend {
     };
   };
 
-  // Serve a vault game's files at /g/<slug>/<path> (empty path → index.html).
+  // ─── Curator review of a quarantined game ──────────────────────────────
+  //
+  // Quarantine stops /g/<slug>/ serving for everyone, curators included, and
+  // a plain page load carries no session. So a curator registers a review
+  // ticket (random, generated in their browser) through a signed call, and the
+  // game serves under /review/<ticket>/<slug>/ while the ticket lives. The
+  // ticket is in the PATH so the game's relative asset URLs resolve under it.
+  // Tickets are transient on purpose: an upgrade just ends open reviews.
+
+  type ReviewTicket = { slug : Text; curator : Blob; expiresNs : Nat64 };
+  transient let reviewTickets = Map.empty<Text, ReviewTicket>();
+  transient let REVIEW_TTL_NS : Nat64 = 3_600_000_000_000; // 1 hour
+  transient let REVIEW_MAX_OPEN : Nat = 256;
+
+  func isTicketText(t : Text) : Bool {
+    if (Text.size(t) != 64) return false;
+    for (c in t.chars()) {
+      if (not (Char.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
+    };
+    true;
+  };
+
+  func reviewOk(ticket : Text, slug : Text) : Bool {
+    switch (Map.get(reviewTickets, Text.compare, ticket)) {
+      case (?r) r.slug == slug and r.expiresNs > nowNs2();
+      case null false;
+    };
+  };
+
+  // Curators only. `ticket` is 32 random bytes as 64 lowercase hex chars.
+  // Returns when the ticket expires (ns). Only vault games need this: a game
+  // on its own canister is served by that canister, not the vault.
+  public shared func open_review(token : Blob, slug : Text, ticket : Text) : async {
+    #ok : Nat64;
+    #err : Text;
+  } {
+    switch (await* authed(token)) {
+      case null { #err "not signed in" };
+      case (?s) {
+        if (not isCurator(s.anchor)) return #err "curators only";
+        if (not isTicketText(ticket)) return #err "a review ticket is 64 lowercase hex characters";
+        switch (Map.get(fileStore, Text.compare, slug)) {
+          case null return #err ("no vault game '" # slug # "'");
+          case (?_) {};
+        };
+        let now = nowNs2();
+        // Drop expired tickets before counting, so the cap only binds on
+        // reviews that are actually open.
+        let expired = List.empty<Text>();
+        for ((k, r) in Map.entries(reviewTickets)) {
+          if (r.expiresNs <= now) List.add(expired, k);
+        };
+        for (k in List.values(expired)) { ignore Map.delete(reviewTickets, Text.compare, k) };
+        if (Map.size(reviewTickets) >= REVIEW_MAX_OPEN) return #err "too many open reviews — try again later";
+        switch (Map.get(reviewTickets, Text.compare, ticket)) {
+          case (?_) return #err "that review ticket is already in use";
+          case null {};
+        };
+        let expiresNs = now + REVIEW_TTL_NS;
+        Map.add(reviewTickets, Text.compare, ticket, { slug; curator = s.anchor; expiresNs });
+        #ok expiresNs;
+      };
+    };
+  };
+
+  // Serve a vault game's files at /g/<slug>/<path> (empty path → index.html),
+  // and — for a curator holding a live review ticket — at
+  // /review/<ticket>/<slug>/<path> even while the game is quarantined.
   public query func http_request(req : HttpRequest) : async HttpResponse {
     // Strip the query string, then split the path.
     let raw = req.url;
@@ -1744,22 +1816,34 @@ persistent actor Backend {
     let segs = Iter.toArray(
       Iter.filter<Text>(Text.split(pathOnly, #char '/'), func(x) { x != "" })
     );
-    if (segs.size() < 2 or segs[0] != "g") {
+    let isReview = segs.size() >= 3 and segs[0] == "review";
+    if (not isReview and (segs.size() < 2 or segs[0] != "g")) {
       return notFound("thebes-games vault — no game at " # pathOnly);
     };
-    let slug = segs[1];
-    let file = if (segs.size() == 2) "index.html" else {
-      Text.join(Iter.fromArray(Array.sliceToArray(segs, 2, segs.size())), "/");
+    let review = if (isReview) segs[1] else "";
+    let slug = if (isReview) segs[2] else segs[1];
+    let fileAt = if (isReview) 3 else 2;
+    if (isReview and not reviewOk(review, slug)) {
+      return {
+        status_code = 403;
+        headers = [("content-type", "text/plain; charset=utf-8"), ("cache-control", "no-store")];
+        body = Text.encodeUtf8("this review link has expired or is not valid — open a new one from the game's page");
+        streaming_strategy = null;
+      };
+    };
+    let file = if (segs.size() == fileAt) "index.html" else {
+      Text.join(Iter.fromArray(Array.sliceToArray(segs, fileAt, segs.size())), "/");
     };
     // Quarantined (report threshold or emergency freeze): NOTHING under
     // /g/<slug>/ serves — not the bundle, not the cover, not the shots. This
     // is what makes the emergency brake actually stop malware, not just hide
     // the card; without it quarantine only flips a flag the frontend honors.
+    // A valid review ticket (checked above) is the one way through.
     switch (Map.get(games, Text.compare, slug)) {
       case (?g) {
         switch (g.status) {
           case (#quarantined _) {
-            return {
+            if (isReview) {} else return {
               status_code = 451;
               headers = [("content-type", "text/plain; charset=utf-8")];
               body = Text.encodeUtf8("'" # slug # "' is under review by the curator panel");
@@ -1820,7 +1904,7 @@ persistent actor Backend {
       case null { notFound("no game '" # slug # "' in the vault") };
       case (?fm) {
         switch (Map.get(fm, Text.compare, file)) {
-          case (?ref) { serveBytes(slug, file, contentType(file), ref) };
+          case (?ref) { serveBytes(slug, file, contentType(file), ref, review) };
           case null { notFound("no file '" # file # "' in '" # slug # "'") };
         };
       };
@@ -1836,7 +1920,11 @@ persistent actor Backend {
     switch (Map.get(games, Text.compare, token.slug)) {
       case (?g) {
         switch (g.status) {
-          case (#quarantined _) { return { body = Blob.fromArray([]); token = null } };
+          case (#quarantined _) {
+            if (not reviewOk(token.review, token.slug)) {
+              return { body = Blob.fromArray([]); token = null };
+            };
+          };
           case (#live) {};
         };
       };
@@ -1855,6 +1943,7 @@ persistent actor Backend {
                 slug = token.slug;
                 path = token.path;
                 index = token.index + 1;
+                review = token.review;
               } else null;
             };
           };
