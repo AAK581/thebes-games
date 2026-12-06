@@ -24,6 +24,7 @@ const CaseView = IDL.Record({ id: IDL.Nat, slug: IDL.Text, kind: IDL.Text, opene
 const ResText = IDL.Variant({ ok: IDL.Text, err: IDL.Text });
 const ResNat = IDL.Variant({ ok: IDL.Nat, err: IDL.Text });
 const ResUnit = IDL.Variant({ ok: IDL.Null, err: IDL.Text });
+const CuratorView = IDL.Record({ anchor: Blob, handle: IDL.Opt(IDL.Text), tag: IDL.Text, owner: IDL.Bool });
 
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (h) => new Uint8Array((h.match(/../g) || []).map((x) => parseInt(x, 16)));
@@ -76,6 +77,13 @@ async function modLog() {
   const [v] = dec([IDL.Vec(LogEntry)], await query("mod_log", enc([], [])));
   return v;
 }
+async function curatorList() {
+  const [v] = dec([IDL.Vec(CuratorView)], await query("list_curators", enc([], [])));
+  return v.map((c) => ({ who: Buffer.from(c.anchor).toString("utf8"), handle: c.handle[0] ?? null, tag: c.tag, owner: c.owner }));
+}
+// Memphis's display tag: the anchor's last 2 bytes as hex (mock anchor = token bytes).
+const tagOf = (name) => Buffer.from(name, "utf8").subarray(-2).toString("hex");
+
 async function openCases() {
   const [v] = dec([IDL.Vec(CaseView)], await query("open_cases", enc([], [])));
   return v;
@@ -125,6 +133,8 @@ async function vote(who, caseId, restore) {
   check("A4 serves while live (200 + marker)", s.code === 200 && s.body.includes("TOTALLY-NOT-MALWARE-MARKER"), `got ${s.code}`);
 
   console.log("═══ B. governance bootstrap (TOFU + curators) ═══");
+  const b0 = await curatorList();
+  check("B0 list_curators() is empty before anyone claims ownership", b0.length === 0, JSON.stringify(b0));
   const [b1] = dec([ResUnit], await call("claim_owner", enc([Blob], [tok("admin")])));
   check("B1 admin claims platform ownership", "ok" in b1, JSON.stringify(b1));
   const [b2] = dec([ResUnit], await call("claim_owner", enc([Blob], [tok("mallory")])));
@@ -135,6 +145,15 @@ async function vote(who, caseId, restore) {
   check("B4 cora is a curator", b4 === true);
   const [b5] = dec([IDL.Bool], await call("am_i_curator", enc([Blob], [tok("mallory")])));
   check("B5 mallory is not", b5 === false);
+  const b6 = await curatorList();
+  check("B6a list_curators() lists exactly admin then cora", b6.length === 2 && b6[0].who === "admin" && b6[1].who === "cora", JSON.stringify(b6));
+  check("B6b only admin is marked owner", b6[0].owner === true && b6[1].owner === false, JSON.stringify(b6));
+  check("B6c tags are the anchors' last 2 bytes, no handles yet", b6[0].tag === tagOf("admin") && b6[1].tag === tagOf("cora") && b6[0].handle === null && b6[1].handle === null, JSON.stringify(b6));
+  const b7log = await modLog();
+  check("B7 the log names the appointee", b7log[0].action === "curator" && b7log[0].detail === `appointed ${tagOf("cora")} as a curator`, b7log[0] && b7log[0].detail);
+  const [b8] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("mallory"), tok("mallory")])));
+  const b8list = await curatorList();
+  check("B8 a non-owner cannot appoint, and the list is unchanged", "err" in b8 && b8list.length === 2 && !b8list.some((c) => c.who === "mallory"), JSON.stringify([b8, b8list]));
 
   console.log("═══ C. three distinct reports → auto-quarantine ═══");
   const c1 = await report("r1", slug, "this is malware");
@@ -316,6 +335,11 @@ async function vote(who, caseId, restore) {
   check("H12a handle resolves to its anchor", (await anchorForU("Shadow Fox")) === "newbie", JSON.stringify(await anchorForU("Shadow Fox")));
   check("H12b case-insensitive", (await anchorForU("shadow fox")) === "newbie");
   check("H12c unknown handle → null", (await anchorForU("Nobody At All")) === null);
+
+  const h13 = await setU("cora", "Cora Curator");
+  const h13list = await curatorList();
+  const cora = h13list.find((c) => c.who === "cora");
+  check("H13 list_curators() shows a curator's chosen handle", "ok" in h13 && cora && cora.handle === "Cora Curator" && cora.tag === tagOf("cora"), JSON.stringify([h13, cora]));
 
   console.log(`\n═══ RESULT: ${pass} passed, ${fail} failed, ${findings.length} findings ═══`);
   for (const f of findings) console.log(`  ▲ ${f}`);

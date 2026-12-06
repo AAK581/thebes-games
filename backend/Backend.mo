@@ -296,7 +296,7 @@ persistent actor Backend {
   // upload_id — without it, a retry after a failed install resumes the SAME
   // upload on the SAME validator (the id is derived from the hash), which
   // pins the deploy to that validator even when it's wedged.
-  transient let BUILD_TAG : Text = "2026-10-04 usernames + appoint by handle";
+  transient let BUILD_TAG : Text = "2026-12-06 public curator list";
 
   public query func build_tag() : async Text { BUILD_TAG };
 
@@ -1270,6 +1270,57 @@ persistent actor Backend {
     };
   };
 
+  // Memphis's public display tag for an anchor: its last 2 bytes as 4 hex
+  // chars (the same rule the frontend's displayTagOf uses).
+  func tagOfAnchor(anchor : Blob) : Text {
+    let bytes = Blob.toArray(anchor);
+    let n = bytes.size();
+    let digits = "0123456789abcdef".chars() |> Iter.toArray(_);
+    var t = "";
+    var i = 0;
+    for (b in bytes.values()) {
+      if (i + 2 >= n) {
+        let v = Nat8.toNat(b);
+        t #= Text.fromChar(digits[v / 16]) # Text.fromChar(digits[v % 16]);
+      };
+      i += 1;
+    };
+    t;
+  };
+
+  // The public handle for an anchor with no session in hand (an appointee):
+  // the chosen username, else the display tag.
+  func displayOfAnchor(anchor : Blob) : Text {
+    switch (Map.get(usernames, Blob.compare, anchor)) {
+      case (?u) u;
+      case null tagOfAnchor(anchor);
+    };
+  };
+
+  type CuratorView = { anchor : Blob; handle : ?Text; tag : Text; owner : Bool };
+
+  // Who can moderate, in public — the curator set is a public role, like the
+  // log of what curators do. Owner first, then the rest in anchor order.
+  // Not `curators`: that name is the stable set, and renaming stable state
+  // to free it is not worth a migration.
+  public query func list_curators() : async [CuratorView] {
+    let view = func(a : Blob) : CuratorView = {
+      anchor = a;
+      handle = Map.get(usernames, Blob.compare, a);
+      tag = tagOfAnchor(a);
+      owner = platformOwner == ?a;
+    };
+    let out = List.empty<CuratorView>();
+    switch (platformOwner) {
+      case (?o) { if (isCurator(o)) List.add(out, view(o)) };
+      case null {};
+    };
+    for (a in Set.values(curators)) {
+      if (platformOwner != ?a) List.add(out, view(a));
+    };
+    List.toArray(out);
+  };
+
   // Owner-only: appoint another curator by anchor id.
   public shared func add_curator(token : Blob, curatorAnchor : Blob) : async {
     #ok;
@@ -1282,7 +1333,7 @@ persistent actor Backend {
           case (?o) {
             if (o != s.anchor) return #err "owner only";
             Set.add(curators, Blob.compare, curatorAnchor);
-            logAction("curator", "", displayOf(s), "appointed a curator", 0);
+            logAction("curator", "", displayOf(s), "appointed " # displayOfAnchor(curatorAnchor) # " as a curator", 0);
             #ok;
           };
           case null { #err "no owner yet" };
