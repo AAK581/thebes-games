@@ -4,7 +4,7 @@
  */
 import { useEffect, useState } from "react";
 import { gameBySlug, type Game } from "../data";
-import { getGame, isFavorite, report, toggleFavorite } from "../registry";
+import { emergencyFreeze, getGame, isFavorite, report, toggleFavorite } from "../registry";
 import { PlayerShell, RatingChip } from "../components";
 import { spriteURI } from "../cover";
 import type { MemphisAuth } from "../useMemphis";
@@ -12,18 +12,22 @@ import type { MemphisAuth } from "../useMemphis";
 export default function GamePage({
   slug,
   auth,
+  isCurator,
   onRequestSignIn,
 }: {
   slug: string;
   auth: MemphisAuth;
+  /** Shows the emergency-freeze control (display only; the backend re-checks). */
+  isCurator: boolean;
   onRequestSignIn: () => void;
 }) {
   // undefined = loading, null = not found. Prefer the chain; on a network
   // error (e.g. the registry isn't deployed yet) fall back to the mock.
   const [game, setGame] = useState<Game | null | undefined>(undefined);
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     let alive = true;
-    setGame(undefined);
+    if (reload === 0) setGame(undefined);
     getGame(slug)
       .then((g) => {
         if (alive) setGame(g);
@@ -34,12 +38,17 @@ export default function GamePage({
     return () => {
       alive = false;
     };
-  }, [slug]);
+  }, [slug, reload]);
 
   const token = auth.session?.session_token_hex;
   const [fav, setFav] = useState(false);
   const [favCount, setFavCount] = useState(0);
   const [reportMsg, setReportMsg] = useState("");
+  // Emergency freeze: an explicit two-step (open the form, give a reason,
+  // confirm) — it takes the game down for everyone at once.
+  const [freezing, setFreezing] = useState(false);
+  const [freezeReason, setFreezeReason] = useState("");
+  const [freezeBusy, setFreezeBusy] = useState(false);
   useEffect(() => {
     if (game) setFavCount(game.favorites);
   }, [game]);
@@ -97,6 +106,25 @@ export default function GamePage({
     }
   }
 
+  async function doFreeze() {
+    if (!token) return onRequestSignIn();
+    const reason = freezeReason.trim();
+    if (!reason) return;
+    setFreezeBusy(true);
+    setReportMsg("freezing…");
+    try {
+      const caseId = await emergencyFreeze(token, g.slug, reason);
+      setReportMsg(`Frozen — case #${caseId} is open for a curator vote on the Log page.`);
+      setFreezing(false);
+      setFreezeReason("");
+      setReload((n) => n + 1);
+    } catch (e) {
+      setReportMsg("Couldn't freeze: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setFreezeBusy(false);
+    }
+  }
+
   return (
     <>
       <p className="crumb">
@@ -114,10 +142,10 @@ export default function GamePage({
             <div className="interstitial">
               <h2>Under curator review</h2>
               <p>
-                This game crossed the community report threshold and is
-                quarantined while a randomly-drawn panel of three curators
-                reviews it — case&nbsp;#{game.caseId}, verdict due within 72
-                hours of the first vote.
+                This game is quarantined while curators review it —
+                case&nbsp;#{game.caseId}. It was either reported past the
+                community threshold or frozen by a curator; two curator votes
+                decide whether it returns or is delisted.
               </p>
               <p>
                 Every action in the case is public on the{" "}
@@ -176,7 +204,51 @@ export default function GamePage({
             <button className="quiet report" onClick={() => void doReport()}>
               ⚑ report
             </button>
+            {isCurator && !quarantined && !freezing && (
+              <button className="quiet report" onClick={() => setFreezing(true)}>
+                ⛔ emergency freeze
+              </button>
+            )}
           </div>
+          {isCurator && freezing && !quarantined && (
+            <form
+              className="freezeform"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void doFreeze();
+              }}
+            >
+              <p className="hint">
+                Takes <strong>{g.title}</strong> down for everyone now and opens
+                a case for a curator vote. Your name and reason go on the public
+                log.
+              </p>
+              <input
+                value={freezeReason}
+                onChange={(e) => setFreezeReason(e.target.value)}
+                placeholder="reason (e.g. malware, stolen game)"
+                aria-label="Reason for the emergency freeze"
+                maxLength={200}
+                disabled={freezeBusy}
+              />
+              <div className="row">
+                <button type="submit" disabled={freezeBusy || !freezeReason.trim()}>
+                  {freezeBusy ? "freezing…" : "Freeze now"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setFreezing(false);
+                    setFreezeReason("");
+                  }}
+                  disabled={freezeBusy}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
           {reportMsg && <p className="hint">{reportMsg}</p>}
         </aside>
       </div>

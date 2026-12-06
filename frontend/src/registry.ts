@@ -443,9 +443,10 @@ export async function report(tokenHex: string, slug: string, reason: string): Pr
   unwrap<string>(res, "report");
 }
 
-export async function emergencyFreeze(tokenHex: string, slug: string, reason: string): Promise<void> {
+/** Curator-only: quarantine a game at once. Returns the case id it opens. */
+export async function emergencyFreeze(tokenHex: string, slug: string, reason: string): Promise<number> {
   const [res] = dec([ResNat], await callRaw("emergency_freeze", enc([BlobT, IDL.Text, IDL.Text], [fromHex(tokenHex), slug, reason])));
-  unwrap<bigint>(res, "emergency_freeze");
+  return Number(unwrap<bigint>(res, "emergency_freeze"));
 }
 
 export async function vote(tokenHex: string, caseId: number, restore: boolean): Promise<void> {

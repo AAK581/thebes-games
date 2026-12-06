@@ -9,6 +9,7 @@ import type { MemphisAuth } from "../useMemphis";
 import {
   amICurator,
   claimOwner,
+  listCurators,
   modLog,
   openCases,
   vote,
@@ -32,6 +33,9 @@ export default function Log({ auth }: { auth: MemphisAuth }) {
   const [log, setLog] = useState<ModLogEntry[]>([]);
   const [cases, setCases] = useState<OpenCase[]>([]);
   const [curator, setCurator] = useState(false);
+  // Whether anyone has claimed platform ownership (the owner is always in
+  // the public curator list). null = unknown, so the claim button stays hidden.
+  const [ownerClaimed, setOwnerClaimed] = useState<boolean | null>(null);
   const [msg, setMsg] = useState("");
   const [loadErr, setLoadErr] = useState("");
 
@@ -41,6 +45,9 @@ export default function Log({ auth }: { auth: MemphisAuth }) {
       setLog(l);
       setCases(c);
       setLoadErr("");
+      listCurators()
+        .then((cs) => setOwnerClaimed(cs.some((x) => x.owner)))
+        .catch(() => setOwnerClaimed(null));
     } catch (e) {
       setLoadErr(e instanceof Error ? e.message : String(e));
     }
@@ -71,6 +78,7 @@ export default function Log({ auth }: { auth: MemphisAuth }) {
       await claimOwner(token);
       setMsg("you are the platform owner and first curator");
       setCurator(await amICurator(token));
+      setOwnerClaimed(true);
     } catch (e) {
       setMsg("couldn't claim: " + (e instanceof Error ? e.message : String(e)));
     }
@@ -122,13 +130,18 @@ export default function Log({ auth }: { auth: MemphisAuth }) {
                 ))}
               </div>
             )
-          ) : (
+          ) : ownerClaimed === false ? (
             <p className="hint">
-              You're not a curator.{" "}
+              No one owns the platform yet.{" "}
               <button className="quiet" onClick={() => void doClaim()}>
                 Claim platform ownership
               </button>{" "}
               (once, by the deployer) to bootstrap the curator set.
+            </p>
+          ) : (
+            <p className="hint">
+              You're not a curator. Curators vote here on reported and frozen
+              games; any curator can appoint another.
             </p>
           )}
           {msg && <p className="hint">{msg}</p>}

@@ -1,6 +1,7 @@
 /**
- * Admin — the platform owner's desk. Lists the current curators (the public
- * list_curators query) and appoints new ones by resolving someone to
+ * Admin — the curators' desk ("Admin" in the owner's nav, "Curate" in any
+ * other curator's). Lists the current curators (the public list_curators
+ * query) and appoints new ones — any curator may — by resolving someone to
  * their Memphis anchor three ways — gaming handle, .thebes identity name, or a
  * pasted anchor id — then add_curator with the tag shown for confirmation. The
  * lookup is EXPLICIT (not a guess-and-fall-back) so a gaming handle "kareem"
@@ -8,11 +9,12 @@
  *
  * The visibility gate here is cosmetic — anyone can read the bundle and call
  * the endpoints directly. The real checks live on-chain: add_curator verifies
- * the caller's anchor against platformOwner. This page only decides what to
- * SHOW, never what is allowed.
+ * the caller is a curator. This page only decides what to SHOW, never what is
+ * allowed.
  */
 import { useEffect, useState } from "react";
 import type { MemphisAuth } from "../useMemphis";
+import type { Role } from "../App";
 import { resolveAnchorByName, displayTagOf } from "../useMemphis";
 import {
   addCurator,
@@ -52,14 +54,16 @@ const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2,
 
 export default function Admin({
   auth,
-  isOwner,
+  role,
   onRequestSignIn,
 }: {
   auth: MemphisAuth;
-  /** null = the owner check is still in flight. */
-  isOwner: boolean | null;
+  /** null = the curator/owner check is still in flight. */
+  role: Role | null;
   onRequestSignIn: () => void;
 }) {
+  const isOwner = role === "owner";
+  const isCurator = role === "owner" || role === "curator";
   const token = auth.session?.session_token_hex;
   const [mode, setMode] = useState<Mode>("handle");
   const [name, setName] = useState("");
@@ -82,15 +86,17 @@ export default function Admin({
   }
 
   useEffect(() => {
-    if (!isOwner) return;
+    if (!isCurator) return;
     loadCurators();
     openCases()
       .then((cs) => setCases(cs.filter((c) => c.resolved === null)))
       .catch(() => setCases([]));
-    adoptableGames()
-      .then((gs) => setAdoptable(gs.length))
-      .catch(() => setAdoptable(0));
-  }, [isOwner]);
+    if (isOwner) {
+      adoptableGames()
+        .then((gs) => setAdoptable(gs.length))
+        .catch(() => setAdoptable(0));
+    }
+  }, [isCurator, isOwner]);
 
   // Resolve exactly the way the owner chose — no guessing across kinds.
   async function lookUp() {
@@ -157,7 +163,7 @@ export default function Admin({
     );
   }
 
-  if (isOwner === null) {
+  if (role === null) {
     return (
       <>
         <h1 className="pagetitle">Admin</h1>
@@ -166,15 +172,14 @@ export default function Admin({
     );
   }
 
-  if (!isOwner) {
+  if (!isCurator) {
     return (
       <>
         <h1 className="pagetitle">Admin</h1>
         <p className="pagelede">
-          This desk belongs to the platform owner. The backend checks every
-          call against the owner's anchor, so there is nothing here for anyone
-          else — every action it can take lands in the{" "}
-          <a href="#/log">public log</a> anyway.
+          This desk is for curators. The backend checks every call against the
+          curator list, so there is nothing here for anyone else — every action
+          it can take lands in the <a href="#/log">public log</a> anyway.
         </p>
       </>
     );
@@ -182,11 +187,11 @@ export default function Admin({
 
   return (
     <>
-      <h1 className="pagetitle">Admin</h1>
+      <h1 className="pagetitle">{isOwner ? "Admin" : "Curate"}</h1>
       <p className="pagelede">
-        The platform owner's desk. Everything done here is an on-chain call
-        checked against your anchor and recorded in the{" "}
-        <a href="#/log">transparency log</a>.
+        {isOwner ? "The platform owner's desk" : "The curators' desk"}.
+        Everything done here is an on-chain call checked against your anchor
+        and recorded in the <a href="#/log">transparency log</a>.
       </p>
 
       <section className="panel">
@@ -224,7 +229,7 @@ export default function Admin({
               </tbody>
             </table>
             <p className="hint">
-              {curators.length === 1
+              {curators.length === 1 && isOwner
                 ? "Only you so far. "
                 : `${curators.length} curators. `}
               This list is public — anyone can read it from the backend, the
@@ -299,7 +304,8 @@ export default function Admin({
           pasted <strong>anchor id</strong> (they copy it from their identity
           drawer). Choosing the kind avoids a handle like "kareem" being
           mistaken for the identity "kareem.thebes". All three resolve to the
-          same anchor the tag confirms. Curators vote on reported games at the
+          same anchor the tag confirms. Any curator can appoint, and the log
+          shows who appointed whom. Curators vote on reported games at the
           desk on the <a href="#/log">Log</a> page; a case resolves at 2 votes.
         </p>
       </section>
@@ -308,17 +314,18 @@ export default function Admin({
         <h2>Open cases</h2>
         {cases.length === 0 ? (
           <p className="hint">
-            No open cases. You sit on the curator panel too — when a case
-            opens, vote at the <a href="#/log">curator desk</a>.
+            No open cases. When a game is reported past the threshold or
+            frozen, vote on it at the <a href="#/log">curator desk</a>. To
+            freeze a game yourself, use the button on its page.
           </p>
         ) : (
           <p>
             {cases.length} open {cases.length === 1 ? "case" : "cases"} —{" "}
-            {cases.map((c) => c.slug).join(", ")}. You're a curator too: vote
-            at the <a href="#/log">curator desk</a>.
+            {cases.map((c) => c.slug).join(", ")} — vote at the{" "}
+            <a href="#/log">curator desk</a>.
           </p>
         )}
-        {adoptable > 0 && (
+        {isOwner && adoptable > 0 && (
           <p className="hint">
             {adoptable} unowned house {adoptable === 1 ? "listing" : "listings"}{" "}
             waiting — adopt from <a href="#/mine">Mine</a> to edit{" "}

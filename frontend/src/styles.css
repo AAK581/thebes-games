@@ -1598,3 +1598,11 @@ button.chip {
 .logtable.curators .chip {
   margin-left: 0.5rem;
 }
+
+/* Game page: the curator's emergency-freeze form in the facts rail. */
+.freezeform {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.6rem;
+}

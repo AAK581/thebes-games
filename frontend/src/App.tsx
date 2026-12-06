@@ -9,7 +9,7 @@ import { clearAllConsent } from "./memphisDelegation";
 import MemphisGate from "./MemphisGate";
 import { useHashRoute } from "./router";
 import { Frieze, Mark } from "./components";
-import { amIOwner, myUsername } from "./registry";
+import { amICurator, amIOwner, myUsername } from "./registry";
 import Home from "./pages/Home";
 import GamePage from "./pages/Game";
 import Upload from "./pages/Upload";
@@ -17,31 +17,39 @@ import MyGames from "./pages/MyGames";
 import Log from "./pages/Log";
 import Admin from "./pages/Admin";
 
+export type Role = "owner" | "curator" | "none";
+
 export default function App() {
   const auth = useMemphis();
   const route = useHashRoute();
   const [authOpen, setAuthOpen] = useState(false);
 
-  // Is this the platform owner? Drives the Admin nav link and the admin
-  // page's gate — display only; the backend re-checks every owner call.
-  // null = check in flight (so #/admin doesn't flash "not yours" at the
-  // owner while the registry answers).
+  // Is this a curator, and is it the platform owner (always a curator too)?
+  // Drives the Admin/Curate nav link, the desk's gate, and the freeze button —
+  // display only; the backend re-checks every curator and owner call.
+  // null = check in flight (so #/admin doesn't flash "not yours" at a curator
+  // while the registry answers). Non-curators cost one call, as before.
   const token = auth.session?.session_token_hex;
-  const [isOwner, setIsOwner] = useState<boolean | null>(false);
+  const [role, setRole] = useState<Role | null>("none");
   useEffect(() => {
     if (!token) {
-      setIsOwner(false);
+      setRole("none");
       return;
     }
     let stale = false;
-    setIsOwner(null);
-    amIOwner(token)
-      .then((v) => !stale && setIsOwner(v))
-      .catch(() => !stale && setIsOwner(false));
+    setRole(null);
+    amICurator(token)
+      .then(async (curator) => {
+        if (!curator) return "none" as const;
+        return (await amIOwner(token)) ? ("owner" as const) : ("curator" as const);
+      })
+      .then((r) => !stale && setRole(r))
+      .catch(() => !stale && setRole("none"));
     return () => {
       stale = true;
     };
   }, [token]);
+  const isCurator = role === "owner" || role === "curator";
 
   // The gaming handle — the public byline. string = set, null = none,
   // undefined = loading. Lives here so the header chip, the identity drawer,
@@ -99,9 +107,9 @@ export default function App() {
           <a href="#/log" {...current("log")}>
             Log
           </a>
-          {isOwner === true && (
+          {isCurator && (
             <a href="#/admin" {...current("admin")}>
-              Admin
+              {role === "owner" ? "Admin" : "Curate"}
             </a>
           )}
         </nav>
@@ -136,6 +144,7 @@ export default function App() {
           <GamePage
             slug={route.slug}
             auth={auth}
+            isCurator={isCurator}
             onRequestSignIn={() => setAuthOpen(true)}
           />
         )}
@@ -153,7 +162,7 @@ export default function App() {
         {route.name === "admin" && (
           <Admin
             auth={auth}
-            isOwner={isOwner}
+            role={role}
             onRequestSignIn={() => setAuthOpen(true)}
           />
         )}
