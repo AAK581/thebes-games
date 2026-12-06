@@ -1606,3 +1606,13 @@ button.chip {
   gap: 0.5rem;
   margin-top: 0.6rem;
 }
+
+.logtable.curators .rowaction {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.logtable.curators .rowaction .row {
+  justify-content: flex-end;
+  gap: 0.4rem;
+}

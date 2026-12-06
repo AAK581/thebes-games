@@ -22,6 +22,7 @@ import {
   anchorForUsername,
   listCurators,
   openCases,
+  removeCurator,
   type Curator,
   type OpenCase,
 } from "../registry";
@@ -75,6 +76,10 @@ export default function Admin({
   /** null = still loading (a failed load sets curatorsErr instead). */
   const [curators, setCurators] = useState<Curator[] | null>(null);
   const [curatorsErr, setCuratorsErr] = useState("");
+  // Removal is two-step: pick a row (confirming), then confirm.
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [removeMsg, setRemoveMsg] = useState("");
+  const myHex = auth.session?.anchor_id_hex?.toLowerCase() ?? "";
 
   function loadCurators() {
     listCurators()
@@ -146,6 +151,27 @@ export default function Admin({
     }
   }
 
+  async function doRemove(c: Curator) {
+    if (!token) return;
+    const label = c.handle ?? `#${c.tag}`;
+    setBusy(true);
+    setRemoveMsg("");
+    try {
+      const r = await removeCurator(token, c.anchor);
+      setRemoveMsg(
+        "removed" in r
+          ? `${label} is no longer a curator — publicly logged`
+          : `you back removing ${label}: ${r.pending} of 2 curators so far — publicly logged`
+      );
+      setConfirming(null);
+      loadCurators();
+    } catch (e) {
+      setRemoveMsg("couldn't remove: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const foundHex = found ? toHex(found.anchor) : "";
   const alreadyCurator = !!found && !!curators?.some((c) => toHex(c.anchor) === foundHex);
 
@@ -208,32 +234,77 @@ export default function Admin({
                   <th>curator</th>
                   <th>tag</th>
                   <th>anchor id</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>
                 {curators.map((c) => {
                   const hex = toHex(c.anchor);
+                  // The owner can't be removed; a curator can't back their
+                  // own removal (the owner's self row is the owner row).
+                  const removable = !c.owner && hex !== myHex;
+                  const verb = isOwner
+                    ? "Remove"
+                    : c.removalBackers > 0
+                      ? "Back removal"
+                      : "Propose removal";
                   return (
                     <tr key={hex}>
                       <td className="why">
                         {c.handle ?? <span className="hint">no gaming handle yet</span>}
                         {c.owner && <span className="chip gold">owner</span>}
+                        {hex === myHex && !c.owner && <span className="chip">you</span>}
+                        {c.removalBackers > 0 && (
+                          <span className="chip caution">removal {c.removalBackers} of 2</span>
+                        )}
                       </td>
                       <td className="actor">#{c.tag}</td>
                       <td className="actor" title={hex}>
                         {hex.slice(0, 8)}…{hex.slice(-4)}
+                      </td>
+                      <td className="rowaction">
+                        {removable &&
+                          (confirming === hex ? (
+                            <span className="row">
+                              <button onClick={() => void doRemove(c)} disabled={busy}>
+                                {busy ? "…" : `${verb}?`}
+                              </button>
+                              <button
+                                className="secondary"
+                                onClick={() => setConfirming(null)}
+                                disabled={busy}
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              className="quiet"
+                              onClick={() => {
+                                setConfirming(hex);
+                                setRemoveMsg("");
+                              }}
+                              disabled={busy}
+                            >
+                              {verb}
+                            </button>
+                          ))}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+            {removeMsg && <p className="hint">{removeMsg}</p>}
             <p className="hint">
               {curators.length === 1 && isOwner
                 ? "Only you so far. "
                 : `${curators.length} curators. `}
               This list is public — anyone can read it from the backend, the
-              same as the <a href="#/log">log</a> of what curators do.
+              same as the <a href="#/log">log</a> of what curators do.{" "}
+              {isOwner
+                ? "You can remove any curator at once."
+                : "A curator is removed when two curators back it (the owner can remove at once); the owner can't be removed."}
             </p>
           </>
         )}

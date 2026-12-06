@@ -14,6 +14,7 @@
  *   clear_cover   : (blob, text)                  -> variant { ok;      err:text }
  *   adoptable_games: ()                           -> vec GameView          (query)
  *   list_curators : ()                            -> vec CuratorView       (query)
+ *   remove_curator: (blob, blob)                  -> variant { removed; pending:nat; err:text }
  *   catalogue     : ()                            -> vec GameView          (query)
  *   game          : (text)                        -> opt GameView          (query)
  */
@@ -369,6 +370,7 @@ const CuratorViewT = IDL.Record({
   handle: IDL.Opt(IDL.Text),
   tag: IDL.Text,
   owner: IDL.Bool,
+  removalBackers: IDL.Nat,
 });
 
 export interface Curator {
@@ -378,6 +380,8 @@ export interface Curator {
   /** Memphis display tag (last 2 anchor bytes, hex). */
   tag: string;
   owner: boolean;
+  /** Curators currently backing this curator's removal (2 removes). */
+  removalBackers: number;
 }
 
 /** Everyone who can moderate — public; the platform owner first. */
@@ -389,7 +393,25 @@ export async function listCurators(): Promise<Curator[]> {
     handle: c.handle.length ? c.handle[0] : null,
     tag: c.tag,
     owner: c.owner,
+    removalBackers: Number(c.removalBackers),
   }));
+}
+
+const ResRemove = IDL.Variant({ removed: IDL.Null, pending: IDL.Nat, err: IDL.Text });
+
+/**
+ * Remove a curator. The owner removes at once; any other curator backs a
+ * removal, which takes effect at 2 backers. Returns the outcome.
+ */
+export async function removeCurator(
+  tokenHex: string,
+  anchor: Uint8Array
+): Promise<{ removed: true } | { pending: number }> {
+  const [res] = dec([ResRemove], await callRaw("remove_curator", enc([BlobT, BlobT], [fromHex(tokenHex), anchor])));
+  const r = res as Record<string, unknown>;
+  if ("err" in r) throw new Error(String(r.err));
+  if ("pending" in r) return { pending: Number(r.pending) };
+  return { removed: true };
 }
 
 /** Owner-only: appoint a curator by their Memphis anchor id. */

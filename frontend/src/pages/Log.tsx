@@ -18,7 +18,15 @@ import {
 } from "../registry";
 
 function actionChip(action: string) {
-  const caution = ["freeze", "emergency-freeze", "quarantine", "delist", "strike"];
+  const caution = [
+    "freeze",
+    "emergency-freeze",
+    "quarantine",
+    "delist",
+    "strike",
+    "removal-proposed",
+    "curator-removed",
+  ];
   const good = ["restore"];
   const cls = caution.includes(action)
     ? "chip caution"
