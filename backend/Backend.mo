@@ -296,7 +296,7 @@ persistent actor Backend {
   // upload_id — without it, a retry after a failed install resumes the SAME
   // upload on the SAME validator (the id is derived from the hash), which
   // pins the deploy to that validator even when it's wedged.
-  transient let BUILD_TAG : Text = "2026-12-06 public curator list";
+  transient let BUILD_TAG : Text = "2026-12-06 curators appoint curators";
 
   public query func build_tag() : async Text { BUILD_TAG };
 
@@ -1321,7 +1321,8 @@ persistent actor Backend {
     List.toArray(out);
   };
 
-  // Owner-only: appoint another curator by anchor id.
+  // Any curator (the owner is one) may appoint another curator by anchor id.
+  // The log names both who appointed and who was appointed.
   public shared func add_curator(token : Blob, curatorAnchor : Blob) : async {
     #ok;
     #err : Text;
@@ -1329,15 +1330,10 @@ persistent actor Backend {
     switch (await* authed(token)) {
       case null { #err "not signed in" };
       case (?s) {
-        switch (platformOwner) {
-          case (?o) {
-            if (o != s.anchor) return #err "owner only";
-            Set.add(curators, Blob.compare, curatorAnchor);
-            logAction("curator", "", displayOf(s), "appointed " # displayOfAnchor(curatorAnchor) # " as a curator", 0);
-            #ok;
-          };
-          case null { #err "no owner yet" };
-        };
+        if (not isCurator(s.anchor)) return #err "curators only";
+        Set.add(curators, Blob.compare, curatorAnchor);
+        logAction("curator", "", displayOf(s), "appointed " # displayOfAnchor(curatorAnchor) # " as a curator", 0);
+        #ok;
       };
     };
   };

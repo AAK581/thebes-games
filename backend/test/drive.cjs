@@ -153,7 +153,7 @@ async function vote(who, caseId, restore) {
   check("B7 the log names the appointee", b7log[0].action === "curator" && b7log[0].detail === `appointed ${tagOf("cora")} as a curator`, b7log[0] && b7log[0].detail);
   const [b8] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("mallory"), tok("mallory")])));
   const b8list = await curatorList();
-  check("B8 a non-owner cannot appoint, and the list is unchanged", "err" in b8 && b8list.length === 2 && !b8list.some((c) => c.who === "mallory"), JSON.stringify([b8, b8list]));
+  check("B8 a non-curator cannot appoint, and the list is unchanged", "err" in b8 && b8list.length === 2 && !b8list.some((c) => c.who === "mallory"), JSON.stringify([b8, b8list]));
 
   console.log("═══ C. three distinct reports → auto-quarantine ═══");
   const c1 = await report("r1", slug, "this is malware");
@@ -340,6 +340,21 @@ async function vote(who, caseId, restore) {
   const h13list = await curatorList();
   const cora = h13list.find((c) => c.who === "cora");
   check("H13 list_curators() shows a curator's chosen handle", "ok" in h13 && cora && cora.handle === "Cora Curator" && cora.tag === tagOf("cora"), JSON.stringify([h13, cora]));
+
+  console.log("═══ I. curators appoint curators ═══");
+  const [i1] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("cora"), tok("dana")])));
+  check("I1 a curator who is not the owner appoints dana", "ok" in i1, JSON.stringify(i1));
+  const i2list = await curatorList();
+  check("I2 dana is listed, not as owner; still exactly one owner", i2list.some((c) => c.who === "dana" && !c.owner) && i2list.filter((c) => c.owner).length === 1 && i2list[0].who === "admin", JSON.stringify(i2list));
+  const i3log = await modLog();
+  check("I3 the log credits the appointing curator and names dana", i3log[0].action === "curator" && i3log[0].who === "Cora Curator" && i3log[0].detail === `appointed ${tagOf("dana")} as a curator`, i3log[0] && `${i3log[0].who}: ${i3log[0].detail}`);
+  const [i4] = dec([IDL.Bool], await call("am_i_curator", enc([Blob], [tok("dana")])));
+  check("I4 dana is a curator", i4 === true);
+  const [i5] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("r1"), tok("r1")])));
+  const i5list = await curatorList();
+  check("I5 a non-curator still cannot appoint (not even themself)", "err" in i5 && i5.err === "curators only" && !i5list.some((c) => c.who === "r1"), JSON.stringify([i5, i5list.length]));
+  const [i6] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("badguy"), tok("badguy")])));
+  check("I6 an invalid session cannot appoint", "err" in i6, JSON.stringify(i6));
 
   console.log(`\n═══ RESULT: ${pass} passed, ${fail} failed, ${findings.length} findings ═══`);
   for (const f of findings) console.log(`  ▲ ${f}`);
