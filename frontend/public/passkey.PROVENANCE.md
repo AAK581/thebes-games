@@ -1,148 +1,64 @@
-# passkey.js — provenance
+# passkey.js, recovery.js, noble-ed25519-3.1.0.js — provenance
 
-- **md5**: `dc3a9b8e8b28c7847b534a4028d7b9a8` (patched; upstream was
-  `f4685f75507e3658c8ec2ad7f9e48365`)
-- **copied from**: `canisters/thebes-ide/examples-react/chat/public/passkey.js`
-  on 2026-07-27 (branch `feat/new-project-command`) — the same client the
-  live Memphis site (`canisters/memphis-frontend/dist/passkey.js`) and the
-  thebes-ide React examples ship.
-- **talks to**: Memphis canister **cid 921** on the production network via
-  the boundary (`POST /api/call`, `GET /api/receipt`,
-  `POST /api/v1/canister/921/query`).
-- **surface**: `window.MemphisPasskey` — `register`, `signIn`,
-  `signInOrRegister`, `whoami`, `lookupName`, `loadSession`,
-  `saveSession`, `clearSession`, `signOut`.
+All three are the Memphis team's runtime files, copied **unchanged** from the
+Memphis connect page except for one line in `passkey.js` (below).
+
+- **copied from**: `canisters/memphis/connect-page/public/` on upstream branch
+  `feat/memphis-device-link-oct26` (tip `040b9d57e`, 2026-10-27), on
+  2026-12-06. The connect page README: these are "the SDK's runtime files: an
+  app ships a copy of them, never a fork."
+- **identical to what production serves** at
+  `https://memphis.mercaturaforum.com/connect/` (checked 2026-12-06):
+  - `passkey.js` upstream md5 `551b62f44fe252bfa1b4192d7d6f5f11`
+    (this copy, patched: `38444d0d6a9e3d2936087eccc58cdb4c`)
+  - `recovery.js` `6e1a973a1ca6886e68c3d9259a222160` (unchanged)
+  - `noble-ed25519-3.1.0.js` `6f0782fbfab9dd208434ce300ebe70bc` (unchanged;
+    passkey.js imports it from beside itself to sign where WebCrypto lacks
+    Ed25519)
+- **talks to**: Memphis canister **cid 921** via the boundary. Every update
+  is Ed25519-signed (substrate V150 refuses an unsigned named sender).
+
+## Why this replaced the July copy
+
+Live Memphis refuses a one-factor identity: `register` with one passkey
+answers `INV-MEM-1 … a new identity requires at least 2 distinct factors`
+(probed 2026-12-06). The July client could only register one passkey, so
+nobody could create an identity here. This client carries the multi-factor
+ceremony (`beginRegistrationChallenge`, `buildDeviceFactor`,
+`buildRecoveryFactor` from `recovery.js`, `registerWithFactors`) and phrase
+sign-in (`signInWithRecoveryPhrase`); `useMemphis.ts` drives them the way the
+connect page does. The July copy's patches — error decoding, transient
+tolerance, ChallengeExpired diagnosis, signed calls — are all handled upstream
+now, so they were dropped.
+
+## The one divergence: per-app session scope
+
+`STORAGE_KEY` is `memphisSessionV1:<scope>` when the page sets
+`window.MEMPHIS_SESSION_SCOPE` (the backend cid, set in index.html before
+the script tags). `localStorage` is keyed by ORIGIN, not path, and every app
+deployed to the gateway shares one origin (`/_/raw/<cid>/`) — so upstream's
+fixed key opens a brand-new app **already signed in with another app's
+session**. Observed live in July.
+
+Does NOT change on-chain identity: Memphis derives the per-app principal
+from `location.origin`, so two apps on one gateway host still resolve to
+the same identity.
 
 ## The RP_ID constraint (read before debugging sign-in)
 
 `passkey.js` pins `RP_ID = "memphis.mercaturaforum.com"`. WebAuthn requires
 the relying-party id to match the page's origin (or be a registrable
-suffix of it). Consequences for a scaffolded app:
+suffix of it). Consequences:
 
 - ✅ **Served from the gateway** (`https://memphis.mercaturaforum.com/_/raw/<cid>/index.html`)
   — same origin, passkeys work.
-- ❌ **`npm run dev` on `http://localhost:5173`** — origin mismatch, the
-  browser refuses the credential. Local dev can exercise the backend
-  (queries/updates proxy fine) but **not** passkey sign-in. Test auth on
-  a deployed build.
-
-To retarget a different deployment, change `RP_ID` **and** `BOUNDARY` at
-the top of the vendored file to that host.
-
----
-
-# Divergences from upstream
-
-Four, added 2026-07-28/29 while getting sign-in working on the live
-gateway. Keep them if you re-copy from upstream; each fixes a defect that
-is **still present in production's own copy**.
-
-## 1. Error decoding — upstream mislabels EVERY error
-
-`extractErrorTag` is patched. Upstream passed the *outer* `Result` tag
-(0=`Ok`, 1=`Err`) into a table whose index 1 happens to be
-`"NotAuthenticated"`, so any `Err` — `ChallengeExpired`,
-`InvalidArgument`, `InvariantViolation`, whatever — printed as
-`NotAuthenticated`, and the actual variant (sitting at the offset upstream
-ignored) was never read. This sent a real debugging session down the wrong
-path for an hour.
-
-The patch decodes the *inner* `MemphisError` index and surfaces payload
-text for `InvalidArgument` / `InvariantViolation`. Candid orders variant
-fields by **field-name hash**, not declaration order, so the table is
-hash-sorted:
-
-| idx | variant | idx | variant |
-|---|---|---|---|
-| 0 | InvariantViolation | 5 | NotAuthenticated |
-| 1 | FactorNotFound | 6 | InvalidArgument |
-| 2 | ChallengeExpired | 7 | InsufficientFactors |
-| 3 | Unauthorized | 8 | SessionExpired |
-| 4 | DuplicateCredential | 9 | AnchorNotFound |
-
-Verified against the live canister: `whoami` with a bogus token returns
-`variant { 3_456_837 = variant { 2_801_171_900 } }` — `3_456_837` =
-hash("Err"), `2_801_171_900` = hash("NotAuthenticated") = index 5, exactly
-as the table says.
-
-## 2. Transient tolerance — but only for idempotent methods
-
-`memphisCallAwait` and `memphisQuery` retry via `postJsonWithRetry`
-(4 attempts, linear backoff), gated on a **non-delivery** predicate
-(`validator unreachable` / `no healthy validator` / 502-503-504). The
-boundary fans out to a validator set that flaps in and out; upstream threw
-on the first such answer, so a healthy chain aborted sign-in/sign-out
-(observed live: `call: validator unreachable … <validator>`).
-
-**Retry is restricted to `begin_registration`, `begin_authentication`,
-`end_session`.** The `begin_*` calls mint a fresh challenge per call, so a
-duplicate is harmless; `end_session` is idempotent.
-
-**`register` / `authenticate` / `claim_name` are NEVER re-sent.** The first
-two consume a single-use challenge: if a submission actually landed and
-only its *response* was lost, a re-send finds the challenge gone and fails
-`ChallengeExpired` — converting a recoverable blip into a dead end. This
-restriction was added after a live `register: ChallengeExpired` in which
-the original broad retry could not be ruled out as the cause.
-
-Also fixed: the receipt poll treated **any** `status:"error"` as a canister
-rejection, so a gateway blip mid-poll reported a failure the canister never
-issued. It now keeps polling on a transient, and **backs off 150→1200ms**
-while the gateway is refusing — at a flat 150ms a flapping cluster emitted
-~50 console 502s per call, burying the real error. Snaps back to 150ms on
-the first clean answer.
-
-## 4. Per-app session scope
-
-`STORAGE_KEY` is `memphisSessionV1:<scope>` when the page sets
-`window.MEMPHIS_SESSION_SCOPE` (the scaffolder emits the backend cid,
-before the passkey.js tag). `localStorage` is keyed by ORIGIN, not path,
-and every app deployed to the gateway shares one origin
-(`/_/raw/<cid>/`) — so the upstream fixed key made a brand-new project
-open **already signed in with another app's session**. Observed live.
-
-Does NOT change on-chain identity: Memphis derives the per-app principal
-from `location.origin`, so two apps on one gateway host still resolve to
-the same identity. Per-app principals require per-app origins.
-
-## 3. `ChallengeExpired` diagnosis
-
-`register` records when the challenge was issued and, on
-`ChallengeExpired`, reports elapsed seconds and interprets them. The
-canister returns that one variant for **two different faults**:
-
-- the 5-minute TTL genuinely elapsing, and
-- the challenge not being *found* — already consumed, or lost because
-  `CHALLENGES` is deliberately non-persisted heap state
-  (`canisters/memphis/src/lib.rs:1476`: *"on upgrade, in-flight ceremonies
-  abort and the client retries"*).
-
-They need opposite responses and upstream gave no way to tell them apart.
-
-## 5. Signed calls (substrate V150 / INV-SENDER-AUTH)
-
-Upstream sends every Memphis update from a random, **unsigned** 32-byte
-sender. Since V150 the gateway refuses an unsigned message that names a
-sender (`403 UNSIGNED_NAMED_SENDER`), so register / sign-in / claim-name
-all failed. Verified 2026-12-06: the unpatched file gets
-`call: UNSIGNED_NAMED_SENDER` from cid 921; the patched one gets a reply.
-
-`signedCallBody` now mints a fresh Ed25519 key per call (WebCrypto),
-uses its 32-byte public key as the sender with nonce 0, and signs
-egypt-state `IngressMessage::signing_payload` for a Call:
-`"egypt-l1-ingress-v1" ‖ 0x02 ‖ u64 cid ‖ u32-len method ‖ u32-len arg ‖
-u32-len sender ‖ u64 nonce`, all big-endian. A fresh key per call keeps
-upstream's fresh-nonce-slot-per-submission property; Memphis still auths
-via WebAuthn factor proofs, never msg_caller.
-
-## Upstream follow-up owed
-
-Defects 1 and 2 affect `canisters/memphis-frontend/dist{,-v2-wow,-v3}/passkey.js`
-and every `canisters/thebes-ide/examples-react/*/public/passkey.js`, so
-**error reports from the live Memphis site are untrustworthy** until fixed
-there too. If upstream fixes them differently, re-sync this file.
+- ❌ **`npm run dev` / `vite preview` on localhost** — origin mismatch, the
+  browser refuses the credential ("The relying party ID is not a registrable
+  domain suffix of…"). Everything up to the passkey prompt can be exercised
+  locally; the ceremony itself only on a deployed build.
 
 ## Refreshing
 
-Re-copy from the source above, then re-apply the divergences and
-update the md5 here.
+Re-copy all three from the connect page (`/connect/<file>` on production, or
+the upstream branch above), re-apply the session-scope line in `passkey.js`,
+and update the md5s here.

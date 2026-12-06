@@ -9,8 +9,10 @@
   </head>
   <body>
     <div id="root"></div>
-    <!-- Memphis passkey client (window.MemphisPasskey) -->
+    <!-- Memphis passkey client (window.MemphisPasskey) and the recovery-phrase
+         factor it needs to create an identity (window.MemphisRecovery). -->
     <script>window.MEMPHIS_SESSION_SCOPE = "24874376952694";</script>
+    <script src="./recovery.js"></script>
     <script src="./passkey.js"></script>
     <script type="module" src="./src/main.tsx"></script>
   </body>

@@ -1562,3 +1562,30 @@ button.chip {
     margin-left: 0;
   }
 }
+
+/* Memphis signup: the recovery phrase to write down, and the phrase sign-in. */
+.panel.memphis .phrase {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.4rem 0.9rem;
+  margin: 0.9rem 0;
+  padding: 0.8rem 1rem 0.8rem 2.4rem;
+  background: var(--papyrus-deep);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 0.95rem;
+}
+
+.panel.memphis .phrase li::marker {
+  color: var(--ink-soft);
+}
+
+.panel.memphis .check {
+  display: block;
+  margin: 0 0 0.75rem;
+}
+
+.panel.memphis form.stack {
+  flex-direction: column;
+  align-items: stretch;
+}
