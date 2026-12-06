@@ -147,11 +147,12 @@ async function call(method, argHex) {
 
   console.log("\n── 8. list_curators() — who can moderate ──");
   try {
-    const CuratorView = IDL.Record({ anchor: Blob, handle: IDL.Opt(IDL.Text), tag: IDL.Text, owner: IDL.Bool });
+    const CuratorView = IDL.Record({ anchor: Blob, handle: IDL.Opt(IDL.Text), tag: IDL.Text, owner: IDL.Bool, removalBackers: IDL.Nat });
     const [cv] = IDL.decode([IDL.Vec(CuratorView)], await query("list_curators", enc([], [])));
     if (!cv.length) console.log("   none — no platform owner has been claimed");
     for (const c of cv) {
-      console.log(`   • ${c.handle[0] ?? "(no handle)"}  tag ${c.tag}${c.owner ? "  OWNER" : ""}  anchor ${hex(c.anchor)}`);
+      const removal = Number(c.removalBackers) > 0 ? `  REMOVAL ${c.removalBackers}/2` : "";
+      console.log(`   • ${c.handle[0] ?? "(no handle)"}  tag ${c.tag}${c.owner ? "  OWNER" : ""}${removal}  anchor ${hex(c.anchor)}`);
     }
   } catch (e) {
     console.log(`   ✗ list_curators missing — deploy is behind source (${e.message.slice(0, 50)})`);

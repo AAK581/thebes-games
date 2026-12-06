@@ -255,9 +255,14 @@ persistent actor Backend {
   let cases = Map.empty<Nat, ModCase>();
   let strikes = Map.empty<Blob, Nat>(); // anchor → strike count
   let modLog = List.empty<LogEntry>();
+  // Curator-removal proposals: target anchor → the curators backing it. A new
+  // top-level stable var (upgrade-safe). Only backers who are STILL curators
+  // count, so a removed curator's backing lapses with them.
+  let removalBackers = Map.empty<Blob, Set.Set<Blob>>();
 
   transient let QUARANTINE_THRESHOLD : Nat = 3; // distinct reporters → auto-quarantine
   transient let PANEL_MAJORITY : Nat = 2; // curator votes to resolve a case
+  transient let REMOVAL_BACKERS : Nat = 2; // distinct curators to remove a curator
   transient let SUSPEND_STRIKES : Nat = 3; // publishing blocked at this many strikes
 
   // Limits (MVP; documented, not stubs).
@@ -296,7 +301,7 @@ persistent actor Backend {
   // upload_id — without it, a retry after a failed install resumes the SAME
   // upload on the SAME validator (the id is derived from the hash), which
   // pins the deploy to that validator even when it's wedged.
-  transient let BUILD_TAG : Text = "2026-12-06 curators appoint curators";
+  transient let BUILD_TAG : Text = "2026-12-06 curator removal";
 
   public query func build_tag() : async Text { BUILD_TAG };
 
@@ -1297,7 +1302,27 @@ persistent actor Backend {
     };
   };
 
-  type CuratorView = { anchor : Blob; handle : ?Text; tag : Text; owner : Bool };
+  type CuratorView = {
+    anchor : Blob;
+    handle : ?Text;
+    tag : Text;
+    owner : Bool;
+    removalBackers : Nat; // curators currently backing this curator's removal
+  };
+
+  // Backers of a removal who are still curators (and not the target).
+  func liveBackers(target : Blob) : Nat {
+    switch (Map.get(removalBackers, Blob.compare, target)) {
+      case null 0;
+      case (?b) {
+        var n = 0;
+        for (a in Set.values(b)) {
+          if (a != target and isCurator(a)) n += 1;
+        };
+        n;
+      };
+    };
+  };
 
   // Who can moderate, in public — the curator set is a public role, like the
   // log of what curators do. Owner first, then the rest in anchor order.
@@ -1309,6 +1334,7 @@ persistent actor Backend {
       handle = Map.get(usernames, Blob.compare, a);
       tag = tagOfAnchor(a);
       owner = platformOwner == ?a;
+      removalBackers = liveBackers(a);
     };
     let out = List.empty<CuratorView>();
     switch (platformOwner) {
@@ -1331,9 +1357,62 @@ persistent actor Backend {
       case null { #err "not signed in" };
       case (?s) {
         if (not isCurator(s.anchor)) return #err "curators only";
+        if (isCurator(curatorAnchor)) return #err "already a curator";
+        // A (re-)appointment starts clean: no backing carries over from a
+        // removal that happened, or was proposed, before.
+        ignore Map.delete(removalBackers, Blob.compare, curatorAnchor);
         Set.add(curators, Blob.compare, curatorAnchor);
         logAction("curator", "", displayOf(s), "appointed " # displayOfAnchor(curatorAnchor) # " as a curator", 0);
         #ok;
+      };
+    };
+  };
+
+  // Remove a curator. The platform owner removes at once; any other curator
+  // proposes or backs a removal, which takes effect when REMOVAL_BACKERS
+  // distinct curators (not the target) back it. The owner cannot be removed.
+  // #pending carries how many curators back the removal so far.
+  public shared func remove_curator(token : Blob, target : Blob) : async {
+    #removed;
+    #pending : Nat;
+    #err : Text;
+  } {
+    switch (await* authed(token)) {
+      case null { #err "not signed in" };
+      case (?s) {
+        if (not isCurator(s.anchor)) return #err "curators only";
+        if (not isCurator(target)) return #err "not a curator";
+        if (platformOwner == ?target) return #err "the platform owner can't be removed";
+        let who = displayOfAnchor(target);
+        if (platformOwner == ?s.anchor) {
+          ignore Set.delete(curators, Blob.compare, target);
+          ignore Map.delete(removalBackers, Blob.compare, target);
+          logAction("curator-removed", "", displayOf(s), "removed " # who # " as a curator", 0);
+          return #removed;
+        };
+        if (s.anchor == target) return #err "you can't back your own removal";
+        let backers = switch (Map.get(removalBackers, Blob.compare, target)) {
+          case (?b) b;
+          case null {
+            let b = Set.empty<Blob>();
+            Map.add(removalBackers, Blob.compare, target, b);
+            b;
+          };
+        };
+        if (Set.contains(backers, Blob.compare, s.anchor)) {
+          return #pending (liveBackers(target)); // already backed — no double count
+        };
+        Set.add(backers, Blob.compare, s.anchor);
+        let n = liveBackers(target);
+        if (n >= REMOVAL_BACKERS) {
+          ignore Set.delete(curators, Blob.compare, target);
+          ignore Map.delete(removalBackers, Blob.compare, target);
+          logAction("curator-removed", "", displayOf(s), "removed " # who # " as a curator (" # Nat.toText(n) # " curators agreed)", 0);
+          #removed;
+        } else {
+          logAction("removal-proposed", "", displayOf(s), "backs removing " # who # " as a curator (" # Nat.toText(n) # " of " # Nat.toText(REMOVAL_BACKERS) # ")", 0);
+          #pending n;
+        };
       };
     };
   };

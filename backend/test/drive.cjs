@@ -24,7 +24,8 @@ const CaseView = IDL.Record({ id: IDL.Nat, slug: IDL.Text, kind: IDL.Text, opene
 const ResText = IDL.Variant({ ok: IDL.Text, err: IDL.Text });
 const ResNat = IDL.Variant({ ok: IDL.Nat, err: IDL.Text });
 const ResUnit = IDL.Variant({ ok: IDL.Null, err: IDL.Text });
-const CuratorView = IDL.Record({ anchor: Blob, handle: IDL.Opt(IDL.Text), tag: IDL.Text, owner: IDL.Bool });
+const CuratorView = IDL.Record({ anchor: Blob, handle: IDL.Opt(IDL.Text), tag: IDL.Text, owner: IDL.Bool, removalBackers: IDL.Nat });
+const ResRemove = IDL.Variant({ removed: IDL.Null, pending: IDL.Nat, err: IDL.Text });
 
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (h) => new Uint8Array((h.match(/../g) || []).map((x) => parseInt(x, 16)));
@@ -79,7 +80,7 @@ async function modLog() {
 }
 async function curatorList() {
   const [v] = dec([IDL.Vec(CuratorView)], await query("list_curators", enc([], [])));
-  return v.map((c) => ({ who: Buffer.from(c.anchor).toString("utf8"), handle: c.handle[0] ?? null, tag: c.tag, owner: c.owner }));
+  return v.map((c) => ({ who: Buffer.from(c.anchor).toString("utf8"), handle: c.handle[0] ?? null, tag: c.tag, owner: c.owner, backers: Number(c.removalBackers) }));
 }
 // Memphis's display tag: the anchor's last 2 bytes as hex (mock anchor = token bytes).
 const tagOf = (name) => Buffer.from(name, "utf8").subarray(-2).toString("hex");
@@ -355,6 +356,59 @@ async function vote(who, caseId, restore) {
   check("I5 a non-curator still cannot appoint (not even themself)", "err" in i5 && i5.err === "curators only" && !i5list.some((c) => c.who === "r1"), JSON.stringify([i5, i5list.length]));
   const [i6] = dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok("badguy"), tok("badguy")])));
   check("I6 an invalid session cannot appoint", "err" in i6, JSON.stringify(i6));
+
+  console.log("═══ J. removing curators (owner at once, else 2 curators) ═══");
+  const remove = async (who, target) => {
+    const [v] = dec([ResRemove], await call("remove_curator", enc([Blob, Blob], [tok(who), tok(target)])));
+    return "pending" in v ? { pending: Number(v.pending) } : v;
+  };
+  const appoint = async (who, target) => dec([ResUnit], await call("add_curator", enc([Blob, Blob], [tok(who), tok(target)])))[0];
+  const isCur = async (who) => dec([IDL.Bool], await call("am_i_curator", enc([Blob], [tok(who)])))[0];
+  const backersOf = async (who) => (await curatorList()).find((c) => c.who === who)?.backers;
+
+  const j1 = await remove("cora", "dana");
+  check("J1 a curator proposes removing dana → pending 1, dana still a curator", j1.pending === 1 && (await isCur("dana")) === true, JSON.stringify(j1));
+  check("J1b list_curators shows 1 backer on dana", (await backersOf("dana")) === 1);
+  const j1log = await modLog();
+  check("J1c the proposal is logged with its count", j1log[0].action === "removal-proposed" && j1log[0].who === "Cora Curator" && j1log[0].detail === `backs removing ${tagOf("dana")} as a curator (1 of 2)`, j1log[0] && j1log[0].detail);
+  const j2 = await remove("cora", "dana");
+  check("J2 backing twice does not double-count", j2.pending === 1, JSON.stringify(j2));
+  const j3 = await remove("dana", "dana");
+  check("J3 the target cannot back their own removal", "err" in j3, JSON.stringify(j3));
+  const j4 = await remove("r1", "dana");
+  check("J4 a non-curator cannot back a removal", "err" in j4 && j4.err === "curators only", JSON.stringify(j4));
+  const j5 = await remove("cora", "admin");
+  check("J5 no one can remove the platform owner", "err" in j5 && (await isCur("admin")) === true, JSON.stringify(j5));
+  const j6 = await remove("admin", "admin");
+  check("J6 not even the owner themself", "err" in j6, JSON.stringify(j6));
+  const j7 = await remove("cora", "r1");
+  check("J7 removing a non-curator is refused", "err" in j7 && j7.err === "not a curator", JSON.stringify(j7));
+  check("J8 appointing an existing curator is refused", "err" in (await appoint("cora", "dana")));
+
+  check("J9 cora appoints eve", "ok" in (await appoint("cora", "eve")));
+  const j10 = await remove("eve", "dana");
+  check("J10 a second curator backs it → dana removed", "removed" in j10 && (await isCur("dana")) === false && !(await curatorList()).some((c) => c.who === "dana"), JSON.stringify(j10));
+  const j10log = await modLog();
+  check("J10b the removal is logged, crediting the deciding curator", j10log[0].action === "curator-removed" && j10log[0].detail === `removed ${tagOf("dana")} as a curator (2 curators agreed)`, j10log[0] && `${j10log[0].who}: ${j10log[0].detail}`);
+  check("J11 a removed curator can no longer appoint", "err" in (await appoint("dana", "dana")));
+
+  const j12 = await remove("admin", "eve");
+  check("J12 the owner removes eve at once", "removed" in j12 && (await isCur("eve")) === false, JSON.stringify(j12));
+  const j12log = await modLog();
+  check("J12b logged as the owner's removal", j12log[0].action === "curator-removed" && j12log[0].detail === `removed ${tagOf("eve")} as a curator`, j12log[0] && j12log[0].detail);
+
+  // Backing lapses with the backer: gus backs removing fay, gus is removed,
+  // then cora's backing must count as 1 of 2, not reach 2.
+  check("J13 cora appoints fay and gus", "ok" in (await appoint("cora", "fay")) && "ok" in (await appoint("cora", "gus")));
+  check("J13b gus backs removing fay (1 of 2)", (await remove("gus", "fay")).pending === 1);
+  check("J13c the owner removes gus", "removed" in (await remove("admin", "gus")));
+  check("J13d gus's backing lapsed: fay shows 0 backers", (await backersOf("fay")) === 0, String(await backersOf("fay")));
+  const j13e = await remove("cora", "fay");
+  check("J13e cora's backing is 1 of 2 — fay stays", j13e.pending === 1 && (await isCur("fay")) === true, JSON.stringify(j13e));
+
+  // A re-appointment starts clean.
+  check("J14 cora re-appoints dana", "ok" in (await appoint("cora", "dana")));
+  check("J14b dana starts with 0 backers", (await backersOf("dana")) === 0, String(await backersOf("dana")));
 
   console.log(`\n═══ RESULT: ${pass} passed, ${fail} failed, ${findings.length} findings ═══`);
   for (const f of findings) console.log(`  ▲ ${f}`);
