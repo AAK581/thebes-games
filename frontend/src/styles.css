@@ -1616,3 +1616,14 @@ button.chip {
   justify-content: flex-end;
   gap: 0.4rem;
 }
+
+/* Game page: a curator's way into a quarantined game. */
+.interstitial .reviewgate {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--papyrus-deep);
+}
+
+.reviewnote {
+  margin: 0.9rem 0 0.5rem;
+}

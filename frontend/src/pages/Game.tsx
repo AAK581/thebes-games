@@ -4,7 +4,7 @@
  */
 import { useEffect, useState } from "react";
 import { gameBySlug, type Game } from "../data";
-import { emergencyFreeze, getGame, isFavorite, report, toggleFavorite } from "../registry";
+import { emergencyFreeze, getGame, isFavorite, openReview, report, toggleFavorite } from "../registry";
 import { PlayerShell, RatingChip } from "../components";
 import { spriteURI } from "../cover";
 import type { MemphisAuth } from "../useMemphis";
@@ -49,6 +49,15 @@ export default function GamePage({
   const [freezing, setFreezing] = useState(false);
   const [freezeReason, setFreezeReason] = useState("");
   const [freezeBusy, setFreezeBusy] = useState(false);
+  // Curator review of a quarantined vault game: a one-hour ticket.
+  // ticket null = a canister-hosted game (served by its own canister, no ticket).
+  const [review, setReview] = useState<{ ticket: string | null; expires: Date | null } | null>(null);
+  const [reviewMsg, setReviewMsg] = useState("");
+  const [reviewBusy, setReviewBusy] = useState(false);
+  useEffect(() => {
+    setReview(null);
+    setReviewMsg("");
+  }, [slug, token]);
   useEffect(() => {
     if (game) setFavCount(game.favorites);
   }, [game]);
@@ -106,6 +115,19 @@ export default function GamePage({
     }
   }
 
+  async function startReview() {
+    if (!token) return onRequestSignIn();
+    setReviewBusy(true);
+    setReviewMsg("");
+    try {
+      setReview(await openReview(token, g.slug));
+    } catch (e) {
+      setReviewMsg("Couldn't open a review: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
   async function doFreeze() {
     if (!token) return onRequestSignIn();
     const reason = freezeReason.trim();
@@ -152,6 +174,32 @@ export default function GamePage({
                 <a href="#/log">transparency log</a>. If the reports are not
                 substantiated, the game returns exactly as it was.
               </p>
+              {isCurator && !review && (
+                <div className="reviewgate">
+                  {game.vaultSlug ? (
+                    <>
+                      <p className="hint">
+                        You're a curator: you can load the game to judge it.
+                        It runs only in the sandboxed player below, never
+                        standalone, through a link that works for one hour.
+                      </p>
+                      <button onClick={() => void startReview()} disabled={reviewBusy}>
+                        {reviewBusy ? "opening…" : "Review this game"}
+                      </button>
+                    </>
+                  ) : (
+                    <p className="hint">
+                      You're a curator. This game is hosted on its own canister,
+                      which keeps serving it during the review —{" "}
+                      <button className="quiet" onClick={() => setReview({ ticket: null, expires: null })}>
+                        load it in the sandboxed player
+                      </button>
+                      .
+                    </p>
+                  )}
+                  {reviewMsg && <p className="hint">{reviewMsg}</p>}
+                </div>
+              )}
             </div>
           ) : (
             <PlayerShell
@@ -159,6 +207,25 @@ export default function GamePage({
               auth={auth}
               onRequestSignIn={onRequestSignIn}
             />
+          )}
+
+          {quarantined && isCurator && review && (
+            <>
+              <p className="hint reviewnote">
+                Curator review of case&nbsp;#{game.caseId}
+                {review.expires
+                  ? ` — this link works until ${review.expires.toLocaleTimeString()}.`
+                  : "."}{" "}
+                Plays aren't counted. Vote on the case at the{" "}
+                <a href="#/log">curator desk</a>.
+              </p>
+              <PlayerShell
+                game={game}
+                auth={auth}
+                onRequestSignIn={onRequestSignIn}
+                review={{ ticket: review.ticket }}
+              />
+            </>
           )}
 
           {g.shotUrls && g.shotUrls.length > 0 && (

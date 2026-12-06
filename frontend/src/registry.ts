@@ -15,6 +15,7 @@
  *   adoptable_games: ()                           -> vec GameView          (query)
  *   list_curators : ()                            -> vec CuratorView       (query)
  *   remove_curator: (blob, blob)                  -> variant { removed; pending:nat; err:text }
+ *   open_review   : (blob, text, text)            -> variant { ok:nat64; err:text }
  *   catalogue     : ()                            -> vec GameView          (query)
  *   game          : (text)                        -> opt GameView          (query)
  */
@@ -418,6 +419,26 @@ export async function removeCurator(
 export async function addCurator(tokenHex: string, anchor: Uint8Array): Promise<void> {
   const [res] = dec([ResUnit], await callRaw("add_curator", enc([BlobT, BlobT], [fromHex(tokenHex), anchor])));
   unwrap<null>(res, "add_curator");
+}
+
+/**
+ * Curator-only: open a one-hour review of a quarantined vault game. Generates
+ * a random ticket here (32 bytes from the browser's CSPRNG), registers it with
+ * a signed call, and returns it; the game then serves under
+ * /review/<ticket>/<slug>/ until it expires.
+ */
+export async function openReview(
+  tokenHex: string,
+  slug: string
+): Promise<{ ticket: string; expires: Date }> {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const ticket = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const [res] = dec(
+    [IDL.Variant({ ok: IDL.Nat64, err: IDL.Text })],
+    await callRaw("open_review", enc([BlobT, IDL.Text, IDL.Text], [fromHex(tokenHex), slug, ticket]))
+  );
+  const expiresNs = unwrap<bigint>(res, "open_review");
+  return { ticket, expires: new Date(Number(expiresNs / 1_000_000n)) };
 }
 
 // ─── usernames (the public gaming handle) ────────────────────────────────

@@ -195,10 +195,19 @@ export function PlayerShell({
   game,
   auth,
   onRequestSignIn,
+  review,
 }: {
   game: Game;
   auth: MemphisAuth;
   onRequestSignIn: () => void;
+  /**
+   * A curator reviewing a quarantined game. `ticket` (vault games) makes the
+   * files load from /review/<ticket>/<slug>/ instead of /g/<slug>/; a game on
+   * its own canister needs none. A review never counts as a play and never
+   * offers the standalone link — a game under review may be malware, and
+   * standalone runs it unsandboxed on the shared origin.
+   */
+  review?: { ticket: string | null };
 }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [doc, setDoc] = useState<string | null>(null);
@@ -212,7 +221,9 @@ export function PlayerShell({
   // Where the game's files live: the platform vault (uploaded) at
   // /_/raw/<vault>/g/<slug>/, or the game's own canister at /_/raw/<cid>/.
   const gamePath = game.vaultSlug
-    ? `/_/raw/${VAULT_CID}/g/${game.vaultSlug}/`
+    ? review?.ticket
+      ? `/_/raw/${VAULT_CID}/review/${review.ticket}/${game.vaultSlug}/`
+      : `/_/raw/${VAULT_CID}/g/${game.vaultSlug}/`
     : game.cid
       ? `/_/raw/${game.cid}/`
       : null;
@@ -253,7 +264,7 @@ export function PlayerShell({
   async function boot() {
     if (!src || !gamePath) return;
     setPhase("loading");
-    void recordPlay(game.slug).catch(() => {}); // fire-and-forget play count
+    if (!review) void recordPlay(game.slug).catch(() => {}); // fire-and-forget play count
     try {
       const r = await fetch(src, { cache: "no-store" });
       if (!r.ok) throw new Error(`gateway answered ${r.status}`);
@@ -359,16 +370,19 @@ export function PlayerShell({
           game.sizeMB > 0 && <span className="chip">{game.sizeMB.toFixed(1)} MB</span>
         )}
         <span className="spacer" />
-        <a
-          className="standalone"
-          href={src}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          standalone ↗
-        </a>
+        {!review && (
+          <a
+            className="standalone"
+            href={src}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            standalone ↗
+          </a>
+        )}
       </div>
     </div>
+    {!review && (
     <p className="playernote">
       <span aria-hidden="true">⊙</span> Sign-in and saves live in the
       game's own window. Play here runs sandboxed — an opaque origin with
@@ -379,6 +393,7 @@ export function PlayerShell({
       </a>{" "}
       to sign in.
     </p>
+    )}
     {consent && <ConsentDialog consent={consent} />}
     </>
   );
