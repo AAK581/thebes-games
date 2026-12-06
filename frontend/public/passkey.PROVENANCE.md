@@ -1,6 +1,6 @@
 # passkey.js — provenance
 
-- **md5**: `ce5e3c02e233c3787231e89d03e87257` (patched; upstream was
+- **md5**: `dc3a9b8e8b28c7847b534a4028d7b9a8` (patched; upstream was
   `f4685f75507e3658c8ec2ad7f9e48365`)
 - **copied from**: `canisters/thebes-ide/examples-react/chat/public/passkey.js`
   on 2026-07-27 (branch `feat/new-project-command`) — the same client the
@@ -119,6 +119,22 @@ canister returns that one variant for **two different faults**:
 
 They need opposite responses and upstream gave no way to tell them apart.
 
+## 5. Signed calls (substrate V150 / INV-SENDER-AUTH)
+
+Upstream sends every Memphis update from a random, **unsigned** 32-byte
+sender. Since V150 the gateway refuses an unsigned message that names a
+sender (`403 UNSIGNED_NAMED_SENDER`), so register / sign-in / claim-name
+all failed. Verified 2026-12-06: the unpatched file gets
+`call: UNSIGNED_NAMED_SENDER` from cid 921; the patched one gets a reply.
+
+`signedCallBody` now mints a fresh Ed25519 key per call (WebCrypto),
+uses its 32-byte public key as the sender with nonce 0, and signs
+egypt-state `IngressMessage::signing_payload` for a Call:
+`"egypt-l1-ingress-v1" ‖ 0x02 ‖ u64 cid ‖ u32-len method ‖ u32-len arg ‖
+u32-len sender ‖ u64 nonce`, all big-endian. A fresh key per call keeps
+upstream's fresh-nonce-slot-per-submission property; Memphis still auths
+via WebAuthn factor proofs, never msg_caller.
+
 ## Upstream follow-up owed
 
 Defects 1 and 2 affect `canisters/memphis-frontend/dist{,-v2-wow,-v3}/passkey.js`
@@ -128,5 +144,5 @@ there too. If upstream fixes them differently, re-sync this file.
 
 ## Refreshing
 
-Re-copy from the source above, then re-apply the three divergences and
+Re-copy from the source above, then re-apply the divergences and
 update the md5 here.

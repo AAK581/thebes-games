@@ -550,17 +550,48 @@
         "end_session",
     ]);
 
+    // VENDORED-PATCH: sign every call with a fresh Ed25519 key. Since
+    // substrate V150 (INV-SENDER-AUTH) an unsigned message that names a
+    // sender is refused with UNSIGNED_NAMED_SENDER, so the old random,
+    // unsigned 32-byte sender no longer gets through. A per-call key keeps
+    // the old property — a fresh sender, hence a fresh nonce slot (nonce 0),
+    // per submission — and the canister still auths via WebAuthn factor
+    // proofs, never msg_caller. The signed bytes are egypt-state
+    // `IngressMessage::signing_payload` for a Call: domain, 0x02, u64 cid,
+    // u32-length-prefixed method/arg/sender, u64 nonce, all big-endian.
+    async function signedCallBody(canisterId, method, argBytes) {
+        const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+        const pub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+        const nonce = 0;
+        const enc = new TextEncoder();
+        const domain = enc.encode("egypt-l1-ingress-v1");
+        const m = enc.encode(method);
+        const payload = new Uint8Array(domain.length + 1 + 8 + 4 + m.length + 4 + argBytes.length + 4 + pub.length + 8);
+        const dv = new DataView(payload.buffer);
+        let o = 0;
+        payload.set(domain, o); o += domain.length;
+        payload[o++] = 0x02;
+        dv.setBigUint64(o, BigInt(canisterId)); o += 8;
+        for (const part of [m, argBytes, pub]) {
+            dv.setUint32(o, part.length); o += 4;
+            payload.set(part, o); o += part.length;
+        }
+        dv.setBigUint64(o, BigInt(nonce));
+        const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, payload));
+        return {
+            canister_id: canisterId,
+            method,
+            arg: bytesToHex(argBytes),
+            sender: bytesToHex(pub),
+            nonce,
+            signature: bytesToHex(sig),
+        };
+    }
+
     async function memphisCallAwait(method, argBytes) {
-        const argHex = bytesToHex(argBytes);
-        // Anonymous calls need a fresh sender per submission, otherwise the
-        // validator's per-(sender, nonce) replay set rejects the second call
-        // from "sender=""" with "nonce 0 already used". We don't sign these
-        // envelopes (the canister auths via WebAuthn factor proofs, not
-        // msg_caller), so a random 32-byte sender is fine for transport.
-        const sender = bytesToHex(randomBytes(32));
         const callRes = await postJsonWithRetry(
             BOUNDARY + "/api/call",
-            { canister_id: MEMPHIS_CID, method, arg: argHex, sender },
+            await signedCallBody(MEMPHIS_CID, method, argBytes),
             "call",
             RETRY_SAFE_METHODS.has(method)
         );

@@ -16,26 +16,42 @@ const ResText = IDL.Variant({ ok: IDL.Text, err: IDL.Text });
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (h) => new Uint8Array((h.match(/../g) || []).map((x) => parseInt(x, 16)));
 const enc = (t, v) => hex(new Uint8Array(IDL.encode(t, v)));
-const rnd = () => hex(require("crypto").randomBytes(8));
 
 async function query(method, argHex) {
   const r = await fetch(`${GATEWAY}/api/query`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ canister_id: CID, method, arg: argHex, sender: rnd() }),
+    body: JSON.stringify({ canister_id: CID, method, arg: argHex, sender: "" }),
   });
   const j = await r.json();
   if (j.status !== "success") throw new Error(`query ${method}: ${j.error || JSON.stringify(j)}`);
   return unhex(j.reply || "");
 }
 
+// Updates must be Ed25519-signed (substrate V150 refuses an unsigned named
+// sender). A fresh key per call = a fresh sender with nonce 0. Payload layout:
+// egypt-state IngressMessage::signing_payload for a Call (see thebes.ts).
+function signedCall(method, argHex) {
+  const crypto = require("crypto");
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+  const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
+  const lp = (b) => Buffer.concat([u32(b.length), b]);
+  const nonce = 0;
+  const payload = Buffer.concat([
+    Buffer.from("egypt-l1-ingress-v1"), Buffer.from([0x02]), u64(CID),
+    lp(Buffer.from(method)), lp(Buffer.from(argHex, "hex")), lp(pub), u64(nonce),
+  ]);
+  const signature = crypto.sign(null, payload, privateKey).toString("hex");
+  return { canister_id: CID, method, arg: argHex, sender: pub.toString("hex"), nonce, signature };
+}
+
 async function call(method, argHex) {
-  const sender = rnd();
-  const nj = await (await fetch(`${GATEWAY}/api/next_nonce?sender=${sender}`)).json();
   const cr = await fetch(`${GATEWAY}/api/call`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ canister_id: CID, method, arg: argHex, sender, nonce: nj.next_nonce }),
+    body: JSON.stringify(signedCall(method, argHex)),
   });
   const cj = await cr.json();
   if (!cj.queued || !cj.message_hash) throw new Error(`call ${method}: ${cj.error || JSON.stringify(cj)}`);

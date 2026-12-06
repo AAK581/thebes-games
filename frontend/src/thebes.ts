@@ -3,9 +3,9 @@
 // Talks the node HTTP surface the way the substrate's own dapps do
 // (sample-dapp / memphis-client pattern):
 //
-//   query:  POST /api/query    { canister_id, method, arg, sender }
+//   query:  POST /api/query    { canister_id, method, arg, sender: "" }
 //   update: GET  /api/next_nonce?sender=…
-//           POST /api/call     { canister_id, method, arg, sender, nonce }
+//           POST /api/call     { canister_id, method, arg, sender, nonce, signature }
 //           GET  /api/receipt?hash=…   (poll until the chain finalizes)
 //
 // `arg` and `reply` are hex-encoded Candid bytes. This file hand-rolls
@@ -147,26 +147,111 @@ export function decodeReply(hex: string): string | bigint {
   }
 }
 
-// ─── sender identity (demo-grade) ────────────────────────────────────
+// ─── sender identity: a per-browser Ed25519 key ──────────────────────
 //
-// Updates need a sender + nonce. This starter uses a random per-browser
-// sender kept in localStorage — enough for the demo counter. For real
-// user identity, integrate Memphis (the substrate's identity layer).
+// Updates need a sender + nonce. Since V150 (INV-SENDER-AUTH) the substrate
+// refuses an unsigned update that names a sender (UNSIGNED_NAMED_SENDER): a
+// named sender must be a 32-byte Ed25519 public key and the message must
+// carry that key's signature. The key only owns this browser's NONCE SLOT —
+// the backend never reads msg_caller; who-you-are comes from the Memphis
+// session token in the args. So a key kept in localStorage is enough.
+//
+// Scoped per backend cid. localStorage is per-ORIGIN, and every app on the
+// gateway shares one origin, so an unscoped key hands the SAME sender to
+// every project — their nonce sequences then interleave and one app's
+// submit gets rejected as a replay of another's.
 
-function demoSender(): string {
-  // Scoped per backend cid. localStorage is per-ORIGIN, and every app on
-  // the gateway shares one origin, so an unscoped key hands the SAME
-  // sender to every project — their nonce sequences then interleave and
-  // one app's submit gets rejected as a replay of another's.
-  const KEY = `thebes-demo-sender:${BACKEND_CANISTER_ID}`;
-  let s = localStorage.getItem(KEY);
-  if (!s) {
-    const b = new Uint8Array(8);
-    crypto.getRandomValues(b);
-    s = bytesToHex(b);
-    localStorage.setItem(KEY, s);
+export interface Signer {
+  /** hex of the 32-byte Ed25519 public key — the message's `sender` */
+  sender: string;
+  pub: Uint8Array;
+  key: CryptoKey;
+}
+
+const SIGNER_KEY = `thebes-sender-key:${BACKEND_CANISTER_ID}`;
+
+function b64urlToBytes(s: string): Uint8Array {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64 + "===".slice((b64.length + 3) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function signerFromJwk(jwk: JsonWebKey): Promise<Signer> {
+  if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || !jwk.x || !jwk.d) {
+    throw new Error("not an Ed25519 private key");
   }
-  return s;
+  const pub = b64urlToBytes(jwk.x);
+  if (pub.length !== 32) throw new Error("Ed25519 public key must be 32 bytes");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "Ed25519" }, false, ["sign"]);
+  return { sender: bytesToHex(pub), pub, key };
+}
+
+async function loadOrCreateSigner(): Promise<Signer> {
+  try {
+    const saved = localStorage.getItem(SIGNER_KEY);
+    if (saved) return await signerFromJwk(JSON.parse(saved));
+  } catch {
+    // Storage blocked, or a corrupt entry — mint a fresh key below. A new key
+    // is a new sender with a fresh nonce slot, so nothing is lost.
+  }
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  try {
+    localStorage.setItem(SIGNER_KEY, JSON.stringify(jwk));
+  } catch {
+    // Private mode etc. — the key still works for this page load.
+  }
+  return signerFromJwk(jwk);
+}
+
+let signerPromise: Promise<Signer> | null = null;
+function signer(): Promise<Signer> {
+  if (!signerPromise) {
+    signerPromise = loadOrCreateSigner().catch((e) => {
+      signerPromise = null; // let the next call retry
+      throw new Error(`this browser can't create a signing key (Ed25519): ${e}`);
+    });
+  }
+  return signerPromise;
+}
+
+/** The exact bytes the substrate verifies for a Call (egypt-state
+    `IngressMessage::signing_payload`): domain, variant 0x02, u64 canister id,
+    u32-length-prefixed method / arg / sender, u64 nonce — all big-endian. */
+export function callSigningPayload(
+  canisterId: number,
+  method: string,
+  arg: Uint8Array,
+  sender: Uint8Array,
+  nonce: number
+): Uint8Array {
+  const domain = new TextEncoder().encode("egypt-l1-ingress-v1");
+  const m = new TextEncoder().encode(method);
+  const out = new Uint8Array(domain.length + 1 + 8 + 4 + m.length + 4 + arg.length + 4 + sender.length + 8);
+  const dv = new DataView(out.buffer);
+  let o = 0;
+  out.set(domain, o);
+  o += domain.length;
+  out[o++] = 0x02;
+  dv.setBigUint64(o, BigInt(canisterId));
+  o += 8;
+  for (const part of [m, arg, sender]) {
+    dv.setUint32(o, part.length);
+    o += 4;
+    out.set(part, o);
+    o += part.length;
+  }
+  dv.setBigUint64(o, BigInt(nonce));
+  return out;
+}
+
+async function signCall(s: Signer, method: string, argHex: string, nonce: number): Promise<string> {
+  const payload = callSigningPayload(BACKEND_CANISTER_ID, method, hexToBytes(argHex), s.pub, nonce);
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, s.key, payload);
+  return bytesToHex(new Uint8Array(sig));
 }
 
 // ─── transient-tolerant fetch ─────────────────────────────────────────
@@ -316,10 +401,11 @@ function replayHighWater(err: unknown): number | null {
 /** Claim a nonce and get it onto the wire before the next claim (serialized,
     so arrivals stay ordered); on a replay rejection, jump past the named
     high-water mark and retry (bounded). Returns the node's queued response. */
-function submitOwned(method: string, argHex: string, sender: string): Promise<any> {
+function submitOwned(method: string, argHex: string, s: Signer): Promise<any> {
+  const sender = s.sender;
   return serializeSubmit(async () => {
     let nonce = await claimNonce(sender);
-    let j = await submitCall(method, argHex, sender, nonce);
+    let j = await submitCall(method, argHex, s, nonce);
     let tries = 0;
     while (
       !j.queued &&
@@ -330,7 +416,7 @@ function submitOwned(method: string, argHex: string, sender: string): Promise<an
       tries++;
       const m = j.error.match(/last seen:\s*(\d+)/i);
       nonce = reconcileNonce(sender, m ? Number(m[1]) : nonce);
-      j = await submitCall(method, argHex, sender, nonce);
+      j = await submitCall(method, argHex, s, nonce);
     }
     return j;
   });
@@ -346,7 +432,9 @@ export async function query(method: string, argHex: string): Promise<string | bi
       canister_id: BACKEND_CANISTER_ID,
       method,
       arg: argHex,
-      sender: demoSender(),
+      // Anonymous: the backend never reads the caller, and an unsigned query
+      // that named a sender would trip the substrate's query-sender check.
+      sender: "",
     }),
   });
   if (j.status !== "success") throw new Error(j.error || "query failed");
@@ -356,9 +444,10 @@ export async function query(method: string, argHex: string): Promise<string | bi
 async function submitCall(
   method: string,
   argHex: string,
-  sender: string,
+  s: Signer,
   nonce: number
 ): Promise<any> {
+  const signature = await signCall(s, method, argHex, nonce);
   // The submit itself is deliberately NOT retried on a transient: a retry
   // after a submit that actually landed would execute the update twice.
   const r = await fetch(`${BASE}/api/call`, {
@@ -368,8 +457,9 @@ async function submitCall(
       canister_id: BACKEND_CANISTER_ID,
       method,
       arg: argHex,
-      sender,
+      sender: s.sender,
       nonce,
+      signature,
     }),
   });
   const text = await r.text();
@@ -380,18 +470,18 @@ async function submitCall(
 }
 
 export async function call(method: string, argHex: string): Promise<string | bigint> {
-  const sender = demoSender();
+  const s = await signer();
   // Re-submit on an EXECUTION-time replay: a receipt reporting the nonce was
   // already used means the message never executed, so a fresh, higher nonce is
   // safe. (submitOwned already covers the submit-time replay.)
   for (let attempt = 0; ; attempt++) {
-    const j = await submitOwned(method, argHex, sender);
+    const j = await submitOwned(method, argHex, s);
     if (!j.queued || !j.message_hash) throw new Error(j.error || "call rejected");
     try {
       return await pollReceipt(j.message_hash);
     } catch (e) {
       if (e instanceof NonceReplayError && attempt < 8) {
-        bumpNonceTo(sender, e.lastSeen + 1);
+        bumpNonceTo(s.sender, e.lastSeen + 1);
         continue;
       }
       throw e;
@@ -439,7 +529,7 @@ export async function queryRaw(method: string, argHex: string): Promise<string> 
       canister_id: BACKEND_CANISTER_ID,
       method,
       arg: argHex,
-      sender: demoSender(),
+      sender: "", // anonymous — see query()
     }),
   });
   if (j.status !== "success") throw new Error(j.error || "query failed");
@@ -469,16 +559,16 @@ async function pollReceiptRaw(hashHex: string): Promise<string> {
 
 /** Update returning the raw receipt reply hex (undecoded). */
 export async function callRaw(method: string, argHex: string): Promise<string> {
-  const sender = demoSender();
+  const s = await signer();
   // Re-submit on an EXECUTION-time replay (see call() above).
   for (let attempt = 0; ; attempt++) {
-    const j = await submitOwned(method, argHex, sender);
+    const j = await submitOwned(method, argHex, s);
     if (!j.queued || !j.message_hash) throw new Error(j.error || "call rejected");
     try {
       return await pollReceiptRaw(j.message_hash);
     } catch (e) {
       if (e instanceof NonceReplayError && attempt < 8) {
-        bumpNonceTo(sender, e.lastSeen + 1);
+        bumpNonceTo(s.sender, e.lastSeen + 1);
         continue;
       }
       throw e;
