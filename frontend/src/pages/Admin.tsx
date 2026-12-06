@@ -1,5 +1,6 @@
 /**
- * Admin — the platform owner's desk. Appoint curators by resolving someone to
+ * Admin — the platform owner's desk. Lists the current curators (the public
+ * list_curators query) and appoints new ones by resolving someone to
  * their Memphis anchor three ways — gaming handle, .thebes identity name, or a
  * pasted anchor id — then add_curator with the tag shown for confirmation. The
  * lookup is EXPLICIT (not a guess-and-fall-back) so a gaming handle "kareem"
@@ -17,7 +18,9 @@ import {
   addCurator,
   adoptableGames,
   anchorForUsername,
+  listCurators,
   openCases,
+  type Curator,
   type OpenCase,
 } from "../registry";
 
@@ -45,6 +48,8 @@ function parseAnchorHex(hex: string): Uint8Array | null {
   return out;
 }
 
+const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
 export default function Admin({
   auth,
   isOwner,
@@ -63,9 +68,22 @@ export default function Admin({
   const [msg, setMsg] = useState("");
   const [cases, setCases] = useState<OpenCase[]>([]);
   const [adoptable, setAdoptable] = useState(0);
+  /** null = still loading (a failed load sets curatorsErr instead). */
+  const [curators, setCurators] = useState<Curator[] | null>(null);
+  const [curatorsErr, setCuratorsErr] = useState("");
+
+  function loadCurators() {
+    listCurators()
+      .then((cs) => {
+        setCurators(cs);
+        setCuratorsErr("");
+      })
+      .catch((e) => setCuratorsErr(e instanceof Error ? e.message : String(e)));
+  }
 
   useEffect(() => {
     if (!isOwner) return;
+    loadCurators();
     openCases()
       .then((cs) => setCases(cs.filter((c) => c.resolved === null)))
       .catch(() => setCases([]));
@@ -114,12 +132,16 @@ export default function Admin({
       setMsg(`${found.label} is a curator now — publicly logged`);
       setFound(null);
       setName("");
+      loadCurators();
     } catch (e) {
       setMsg("couldn't appoint: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusy(false);
     }
   }
+
+  const foundHex = found ? toHex(found.anchor) : "";
+  const alreadyCurator = !!found && !!curators?.some((c) => toHex(c.anchor) === foundHex);
 
   if (!auth.signedIn) {
     return (
@@ -168,6 +190,51 @@ export default function Admin({
       </p>
 
       <section className="panel">
+        <h2>Curators</h2>
+        {curatorsErr ? (
+          <p className="hint">couldn't load the curator list: {curatorsErr}</p>
+        ) : curators === null ? (
+          <p className="hint">loading…</p>
+        ) : (
+          <>
+            <table className="logtable curators">
+              <thead>
+                <tr>
+                  <th>curator</th>
+                  <th>tag</th>
+                  <th>anchor id</th>
+                </tr>
+              </thead>
+              <tbody>
+                {curators.map((c) => {
+                  const hex = toHex(c.anchor);
+                  return (
+                    <tr key={hex}>
+                      <td className="why">
+                        {c.handle ?? <span className="hint">no gaming handle yet</span>}
+                        {c.owner && <span className="chip gold">owner</span>}
+                      </td>
+                      <td className="actor">#{c.tag}</td>
+                      <td className="actor" title={hex}>
+                        {hex.slice(0, 8)}…{hex.slice(-4)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <p className="hint">
+              {curators.length === 1
+                ? "Only you so far. "
+                : `${curators.length} curators. `}
+              This list is public — anyone can read it from the backend, the
+              same as the <a href="#/log">log</a> of what curators do.
+            </p>
+          </>
+        )}
+      </section>
+
+      <section className="panel">
         <h2>Appoint a curator</h2>
         <div className="row modepick">
           {MODES.map((m) => (
@@ -214,11 +281,15 @@ export default function Admin({
                 : found.kind === "identity"
                   ? "identity name"
                   : "anchor id"}
-              ) — check the tag with them before appointing.
+              ){alreadyCurator
+                ? " — already a curator."
+                : " — check the tag with them before appointing."}
             </p>
-            <button onClick={() => void appoint()} disabled={busy}>
-              {busy ? "appointing…" : "Appoint as curator"}
-            </button>
+            {!alreadyCurator && (
+              <button onClick={() => void appoint()} disabled={busy}>
+                {busy ? "appointing…" : "Appoint as curator"}
+              </button>
+            )}
           </div>
         )}
         {msg && <p className="hint">{msg}</p>}

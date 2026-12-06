@@ -1589,3 +1589,12 @@ button.chip {
   flex-direction: column;
   align-items: stretch;
 }
+
+/* Admin desk: the curator list (reuses the log table). */
+.logtable.curators {
+  margin: 0.4rem 0 0.6rem;
+}
+
+.logtable.curators .chip {
+  margin-left: 0.5rem;
+}

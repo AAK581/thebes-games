@@ -13,6 +13,7 @@
  *   adopt_game    : (blob, text)                  -> variant { ok;      err:text }
  *   clear_cover   : (blob, text)                  -> variant { ok;      err:text }
  *   adoptable_games: ()                           -> vec GameView          (query)
+ *   list_curators : ()                            -> vec CuratorView       (query)
  *   catalogue     : ()                            -> vec GameView          (query)
  *   game          : (text)                        -> opt GameView          (query)
  */
@@ -361,6 +362,34 @@ export async function adoptGame(tokenHex: string, slug: string): Promise<void> {
 export async function amIOwner(tokenHex: string): Promise<boolean> {
   const [b] = dec([IDL.Bool], await callRaw("am_i_owner", enc([BlobT], [fromHex(tokenHex)])));
   return b as boolean;
+}
+
+const CuratorViewT = IDL.Record({
+  anchor: BlobT,
+  handle: IDL.Opt(IDL.Text),
+  tag: IDL.Text,
+  owner: IDL.Bool,
+});
+
+export interface Curator {
+  anchor: Uint8Array;
+  /** Their gaming handle, or null if they haven't picked one. */
+  handle: string | null;
+  /** Memphis display tag (last 2 anchor bytes, hex). */
+  tag: string;
+  owner: boolean;
+}
+
+/** Everyone who can moderate — public; the platform owner first. */
+export async function listCurators(): Promise<Curator[]> {
+  const [cs] = dec([IDL.Vec(CuratorViewT)], await queryRaw("list_curators", enc([], [])));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (cs as any[]).map((c) => ({
+    anchor: Uint8Array.from(c.anchor),
+    handle: c.handle.length ? c.handle[0] : null,
+    tag: c.tag,
+    owner: c.owner,
+  }));
 }
 
 /** Owner-only: appoint a curator by their Memphis anchor id. */
